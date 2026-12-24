@@ -1,0 +1,3063 @@
+--[[
+    AUTO FARM - Rayfield Gen2
+    Version 4.5 (single file: farm + biome features + custom cubes + world anchor + presents)
+    - no auto reconnect / auto reinject
+    - big sections are wrapped in do...end (Luau limit: 200 locals per function)
+    - v4.5: jump farm rewritten (native jump power, 4 methods, auto-tune, probe tool)
+]]
+if not game:IsLoaded() then game.Loaded:Wait() end
+-- ==========================================
+-- SERVICES
+-- ==========================================
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
+local VirtualUser = game:GetService("VirtualUser")
+local UserInputService = game:GetService("UserInputService")
+local VERSION = "4.5"
+local MOVE_BIND = "FarmMove_v45"
+local Player = Players.LocalPlayer
+local PlayerGui = Player:WaitForChild("PlayerGui", 10)
+local Destroyed = false
+-- unload older versions / standalone addons
+if getgenv then
+    for _, key in ipairs({ "__QuestSpamUnload", "__MB_Unload", "__FarmUnload", "__BiomeUnload", "__PenguinLogRestore", "HellFarmStop" }) do
+        local fn = getgenv()[key]
+        if fn then
+            pcall(fn)
+            getgenv()[key] = nil
+        end
+    end
+    getgenv().BiomeToken = nil -- stops the standalone Biomes + Christmas block
+end
+-- ==========================================
+-- GUI SNAPSHOT (to find and destroy Rayfield's ScreenGui on unload)
+-- ==========================================
+local function guiContainers()
+    local list = {}
+    if gethui then
+        local ok, h = pcall(gethui)
+        if ok and h then list[#list + 1] = h end
+    end
+    local okc, cg = pcall(function() return game:GetService("CoreGui") end)
+    if okc and cg then list[#list + 1] = cg end
+    return list
+end
+local GuiBefore = {}
+local function snapshotGuis()
+    for _, c in ipairs(guiContainers()) do
+        pcall(function()
+            for _, g in ipairs(c:GetChildren()) do GuiBefore[g] = true end
+        end)
+    end
+    if PlayerGui then
+        pcall(function()
+            for _, g in ipairs(PlayerGui:GetChildren()) do GuiBefore[g] = true end
+        end)
+    end
+end
+local RayfieldGuis = {}
+local function collectRayfieldGuis()
+    local function scan(container)
+        pcall(function()
+            for _, g in ipairs(container:GetChildren()) do
+                if not GuiBefore[g] and g:IsA("ScreenGui") then
+                    RayfieldGuis[#RayfieldGuis + 1] = g
+                    GuiBefore[g] = true
+                end
+            end
+        end)
+    end
+    for _, c in ipairs(guiContainers()) do scan(c) end
+    if #RayfieldGuis == 0 and PlayerGui then scan(PlayerGui) end
+end
+snapshotGuis()
+-- ==========================================
+-- LOAD RAYFIELD GEN2
+-- ==========================================
+local okRF, Rayfield = pcall(function()
+    return loadstring(game:HttpGet("https://sirius.menu/gen2"))()
+end)
+if not okRF or not Rayfield then
+    warn("[AutoFarm] Failed to load Rayfield Gen2: " .. tostring(Rayfield))
+    return
+end
+-- ==========================================
+-- SAFE REMOTE RESOLVER
+-- ==========================================
+local function waitPath(root, names, timeout)
+    local current = root
+    for _, name in ipairs(names) do
+        if not current then return nil end
+        current = current:WaitForChild(name, timeout or 5)
+    end
+    return current
+end
+local RemotesFolder = waitPath(ReplicatedStorage, {
+    "Packages", "_Index", "leifstout_networker@0.3.1", "networker", "_remotes"
+}, 8)
+if not RemotesFolder then
+    warn("[AutoFarm] RemotesFolder not found! Game may have updated.")
+    return
+end
+local BlockEvent = waitPath(RemotesFolder, { "BLOCK_SPAWNING", "RemoteEvent" }, 5)
+local CrateFunc = waitPath(RemotesFolder, { "CRATE_HANDLER", "RemoteFunction" }, 5)
+local UpgradeTreeEvent = waitPath(RemotesFolder, { "UPGRADE_TREE_ACTIONS", "RemoteEvent" }, 5)
+local QuestEvent = waitPath(RemotesFolder, { "QUESTS", "RemoteEvent" }, 5)
+-- ==========================================
+-- GLOBAL CLEANUP
+-- ==========================================
+local NIGHT_FPS = 20
+local NightFpsActive = false
+local Preferences -- forward declaration
+local HellActive = false
+local NoclipTouched = setmetatable({}, { __mode = "k" })
+local walkHum, origWalkSpeed
+local jumpHum, origJumpPower, origUseJump
+local function restoreWalk()
+    if walkHum and walkHum.Parent then
+        pcall(function()
+            if origWalkSpeed then walkHum.WalkSpeed = origWalkSpeed end
+            walkHum:Move(Vector3.zero, false)
+        end)
+    end
+    walkHum, origWalkSpeed = nil, nil
+end
+local function restoreJump()
+    if jumpHum and jumpHum.Parent then
+        pcall(function()
+            if origUseJump ~= nil then jumpHum.UseJumpPower = origUseJump end
+            if origJumpPower then jumpHum.JumpPower = origJumpPower end
+        end)
+    end
+    jumpHum, origJumpPower, origUseJump = nil, nil, nil
+end
+local function restoreNoclip()
+    for part in pairs(NoclipTouched) do
+        if part and part.Parent then
+            pcall(function() part.CanCollide = true end)
+        end
+        NoclipTouched[part] = nil
+    end
+end
+local function restoreCharacterPhysics()
+    pcall(function()
+        local char = Player and Player.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if hrp then hrp.AssemblyLinearVelocity = Vector3.zero end
+    end)
+    restoreNoclip()
+    restoreWalk()
+    restoreJump()
+end
+local function restoreRendering()
+    pcall(function() RunService:Set3dRenderingEnabled(true) end)
+    if NightFpsActive and setfpscap and Preferences then
+        NightFpsActive = false
+        pcall(setfpscap, Preferences.FpsLimit == 0 and 999 or Preferences.FpsLimit)
+    end
+end
+local function cleanupAll()
+    for _, bind in ipairs({ MOVE_BIND, "FarmMove_v44", "FarmMove_v43", "FarmMove_v42", "FarmMove_v41", "FarmMove_v40", "FarmMove_v36", "FarmMove_v35", "FarmMove_v33", "FarmMove_v32", "FarmMove_v31", "FarmMove_v30" }) do
+        pcall(function() RunService:UnbindFromRenderStep(bind) end)
+    end
+    restoreRendering()
+    restoreCharacterPhysics()
+    if getgenv and getgenv().FarmCleanup_v2 then
+        for _, item in ipairs(getgenv().FarmCleanup_v2) do
+            local t = typeof(item)
+            if t == "RBXScriptConnection" then
+                pcall(function() item:Disconnect() end)
+            elseif type(item) == "thread" then
+                pcall(task.cancel, item)
+            elseif t == "Instance" then
+                if item:IsA("Tween") then
+                    pcall(function() item:Cancel() end)
+                else
+                    pcall(function() item:Destroy() end)
+                end
+            end
+        end
+    end
+    if getgenv then getgenv().FarmCleanup_v2 = {} end
+end
+cleanupAll()
+local function track(item)
+    if getgenv then
+        if not getgenv().FarmCleanup_v2 then getgenv().FarmCleanup_v2 = {} end
+        table.insert(getgenv().FarmCleanup_v2, item)
+    end
+    return item
+end
+-- ==========================================
+-- CONFIGURATION
+-- ==========================================
+local CONFIG_FILE = "CubeFarmConfig_v21.json"
+Preferences = {
+    Notifications = true,
+    AntiAFK = true,
+    Overlay = true,
+    NightLowGPU = false, -- never saved
+    FpsLimit = 0,
+    WalkSpeed = 50,
+    WalkRadius = 15,
+    JumpPowerOv = 0,  -- 0 = do not touch the game's own jump power
+    JumpDelayMs = 300,
+    JumpMode = 1,     -- 1 = key press, 2 = ChangeState, 3 = both, 4 = Humanoid.Jump property
+    WalkPhaseSec = 30,
+    JumpPhaseSec = 30,
+    QuestRate = 30,   -- ducks
+    BellRate = 10,
+    WildRate = 10,
+    PenguinRps = 15,
+    UnknownRate = 10,
+    TotalRps = 60,    -- cap for all boost remotes together
+    BellGapMs = 300,
+    FlyGapMs = 2200,
+    FishGapMs = 50,
+    SettleMs = 350,
+    FocusSec = 15,
+    PlaceMs = 1050,
+    PlaceJitter = 3,
+    PresentWindow = 100,   -- start holding when the target is this many presents away
+    PresentLead = 0,       -- fire this many presents early (network delay)
+    PresentWaitMin = 30,   -- give up holding after this many minutes
+    PresentCooldown = 1800, -- seconds between presents (fallback)
+}
+-- saved preferences: "boolean" or { min, max }
+local PREF_SPEC = {
+    Notifications = "boolean", AntiAFK = "boolean", Overlay = "boolean",
+    FpsLimit = { 0, 999 }, WalkSpeed = { 5, 500 }, WalkRadius = { 1, 100 },
+    JumpPowerOv = { 0, 100 }, JumpDelayMs = { 0, 1000 }, JumpMode = { 1, 4 },
+    WalkPhaseSec = { 5, 600 }, JumpPhaseSec = { 5, 600 },
+    QuestRate = { 1, 120 }, BellRate = { 1, 40 }, WildRate = { 1, 40 },
+    PenguinRps = { 1, 40 }, UnknownRate = { 1, 40 }, TotalRps = { 10, 300 },
+    BellGapMs = { 0, 2000 }, FlyGapMs = { 100, 10000 }, FishGapMs = { 0, 2000 },
+    SettleMs = { 0, 2000 }, FocusSec = { 3, 120 },
+    PlaceMs = { 100, 3000 }, PlaceJitter = { 0, 50 },
+    PresentWindow = { 5, 500 }, PresentLead = { 0, 10 }, PresentWaitMin = { 1, 120 },
+    PresentCooldown = { 60, 3600 },
+}
+local Rarities = {
+    { Name = "Common",    Key = "common" },
+    { Name = "Uncommon",  Key = "uncommon" },
+    { Name = "Rare",      Key = "rare" },
+    { Name = "Epic",      Key = "epic" },
+    { Name = "Legendary", Key = "legendary" },
+    { Name = "Mythic",    Key = "mythic" },
+}
+local RarityNames = {}
+for _, r in ipairs(Rarities) do RarityNames[r.Name] = true end
+local State = {
+    Place = false,
+    AutoAnchor = false, AutoPresents = false, PresentTargets = true, PresentSave = true,
+    Cubes = false, Money = true, Buy = false, Claim = false, Upgrade = false,
+    AutoQuests = false,
+    AutoWalk = false, PhysWalk = true, AutoJump = false, Noclip = false, JumpAuto = true,
+    Phases = false, ReturnHome = true, GlobalHome = true,
+    QDuck = false, QGlitch = false, QBell = false, QWildlife = false,
+    QPenguin = false, QHell = false, QUnknown = false, AnyBiome = false,
+    BellTP = true, DebugLog = false,
+    Common = false, Uncommon = false, Rare = false, Epic = false, Legendary = false, Mythic = false,
+}
+-- saved extras: homes (key "*" = shared by all maps), learned maps, anchor biomes, timers (unix time)
+local Extra = {
+    Homes = {}, Biomes = {},
+    Anchor = { default = false, arctic = false, heaven = false, hell = false, glitch = false, golden = false, void = false },
+    Timers = { anchor = 0, present = 0 },
+}
+local function writeConfig()
+    if not writefile or Destroyed then return end
+    local data = {
+        Preferences = {}, AutomationStates = {}, RarityFilters = {}, Homes = {},
+        Biomes = Extra.Biomes, Anchor = Extra.Anchor, Timers = Extra.Timers,
+    }
+    for k in pairs(PREF_SPEC) do data.Preferences[k] = Preferences[k] end
+    for k, v in pairs(State) do
+        if RarityNames[k] then
+            data.RarityFilters[k] = v
+        else
+            data.AutomationStates[k] = v
+        end
+    end
+    for m, p in pairs(Extra.Homes) do
+        data.Homes[m] = { x = p.X, y = p.Y, z = p.Z }
+    end
+    pcall(function()
+        writefile(CONFIG_FILE, HttpService:JSONEncode(data))
+    end)
+end
+local saveQueued = false
+local function saveConfig()
+    if saveQueued then return end
+    saveQueued = true
+    task.delay(0.5, function()
+        saveQueued = false
+        writeConfig()
+    end)
+end
+local function loadConfig()
+    if not (isfile and readfile and isfile(CONFIG_FILE)) then return end
+    pcall(function()
+        local data = HttpService:JSONDecode(readfile(CONFIG_FILE))
+        if type(data) ~= "table" then return end
+        if type(data.Preferences) == "table" then
+            for k, spec in pairs(PREF_SPEC) do
+                local v = data.Preferences[k]
+                if spec == "boolean" then
+                    if type(v) == "boolean" then Preferences[k] = v end
+                elseif type(v) == "number" then
+                    Preferences[k] = math.clamp(math.floor(v), spec[1], spec[2])
+                end
+            end
+        end
+        for _, sectionName in ipairs({ "AutomationStates", "RarityFilters" }) do
+            if type(data[sectionName]) == "table" then
+                for k, v in pairs(data[sectionName]) do
+                    if type(State[k]) == "boolean" and type(v) == "boolean" then
+                        State[k] = v
+                    end
+                end
+            end
+        end
+        local a = data.AutomationStates
+        if type(a) == "table" and type(a.QGlitch) ~= "boolean" and type(a.QError) == "boolean" then
+            State.QGlitch = a.QError
+        end
+        if type(data.Homes) == "table" then
+            for m, p in pairs(data.Homes) do
+                if type(m) == "string" and type(p) == "table"
+                    and type(p.x) == "number" and type(p.y) == "number" and type(p.z) == "number" then
+                    Extra.Homes[m] = Vector3.new(p.x, p.y, p.z)
+                end
+            end
+        end
+        if type(data.Biomes) == "table" then
+            for kind, maps in pairs(data.Biomes) do
+                if type(kind) == "string" and type(maps) == "table" then
+                    Extra.Biomes[kind] = {}
+                    for m, v in pairs(maps) do
+                        if type(m) == "string" and v == true then Extra.Biomes[kind][m] = true end
+                    end
+                end
+            end
+        end
+        if type(data.Anchor) == "table" then
+            for m, v in pairs(data.Anchor) do
+                if type(m) == "string" and type(v) == "boolean" then Extra.Anchor[m] = v end
+            end
+        end
+        if type(data.Timers) == "table" then
+            local now = os.time()
+            if type(data.Timers.anchor) == "number" then
+                Extra.Timers.anchor = math.min(data.Timers.anchor, now + 3600)
+            end
+            if type(data.Timers.present) == "number" then
+                Extra.Timers.present = math.min(data.Timers.present, now + 3600)
+            end
+        end
+    end)
+end
+loadConfig()
+if setfpscap and Preferences.FpsLimit > 0 then
+    pcall(setfpscap, Preferences.FpsLimit)
+end
+-- ==========================================
+-- SHARED HELPERS
+-- ==========================================
+local function getAlive()
+    local char = Player.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if hum and hrp and hum.Health > 0 then
+        return hum, hrp
+    end
+    return nil
+end
+local function flatDist(a, b)
+    local dx, dz = a.X - b.X, a.Z - b.Z
+    return math.sqrt(dx * dx + dz * dz)
+end
+local function fmtArgs(...)
+    local t = {}
+    for i = 1, select("#", ...) do
+        local v = select(i, ...)
+        local text = tostring(v)
+        if type(v) == "table" then
+            local ok, js = pcall(function() return HttpService:JSONEncode(v) end)
+            if ok then text = js end
+        end
+        t[#t + 1] = typeof(v) .. ":" .. text:sub(1, 200)
+    end
+    return table.concat(t, ", ")
+end
+local function labelText(l)
+    local ok, text = pcall(function() return l.Text end)
+    if ok and type(text) == "string" then
+        local t = text:lower()
+        t = t:gsub("<[^>]+>", "")
+        return t
+    end
+    return nil
+end
+-- ==========================================
+-- MAP / BIOME HELPERS
+-- ==========================================
+local QSCharm, QSMapHandler
+pcall(function()
+    QSCharm = require(ReplicatedStorage.Source.shared.utils.core.Charm)
+    QSMapHandler = require(ReplicatedStorage.Source.client.gameplay.handlers.mapHandlerClient)
+end)
+local function QSCurrentMap()
+    if not (QSCharm and QSMapHandler) then return "?" end
+    local ok, r = pcall(function() return QSCharm.peek(QSMapHandler.getLoadedMap) end)
+    return ok and tostring(r):lower() or "?"
+end
+local CurMap = QSCurrentMap()
+track(task.spawn(function()
+    while not Destroyed do
+        local m = QSCurrentMap()
+        if m ~= CurMap then
+            CurMap = m
+            print("[AutoFarm] map -> " .. m)
+        end
+        task.wait(0.25)
+    end
+end))
+local COMMON_MAPS = { default = true, hell = true, glitch = true, void = true, ["?"] = true, [""] = true }
+local function isSpecialMap() return not COMMON_MAPS[CurMap] end
+local BIOME_WORDS = {
+    Penguin = { "arctic", "snow", "frozen", "polar", "tundra", "winter", "ice" },
+    Bell = { "heaven", "sanct", "cloud", "angel" },
+    Fish = { "heaven", "sanct", "cloud", "angel" },
+    Fly = { "golden", "gold" },
+}
+local function biomeOk(kind)
+    if State.AnyBiome then return true end
+    local learned = Extra.Biomes[kind]
+    if learned and learned[CurMap] then return true end
+    for _, w in ipairs(BIOME_WORDS[kind] or {}) do
+        if CurMap:find(w, 1, true) then return true end
+    end
+    return false
+end
+local function rememberBiome(kind)
+    if not isSpecialMap() then return end
+    local t = Extra.Biomes[kind]
+    if not t then
+        t = {}
+        Extra.Biomes[kind] = t
+    end
+    if not t[CurMap] then
+        t[CurMap] = true
+        print(("[AutoFarm] learned: %s works in map '%s'"):format(kind, CurMap))
+        saveConfig()
+    end
+end
+-- ---------- home point (one shared point for all maps, or one per map) ----------
+local SOLO_HOME_MAPS = { hell = true, void = true } -- never share a home with these
+local function homeKey(map)
+    if State.GlobalHome and not SOLO_HOME_MAPS[map] then return "*" end
+    return map
+end
+local function getHome(map)
+    local k = homeKey(map)
+    local h = Extra.Homes[k]
+    if not h and k == "*" and Extra.Homes.default then
+        h = Extra.Homes.default -- migrate the old per-map home
+        Extra.Homes["*"] = h
+    end
+    return h
+end
+local function setHome(p)
+    Extra.Homes[homeKey(CurMap)] = p
+    saveConfig()
+end
+-- ==========================================
+-- SHARED STATE USED BY SEVERAL BLOCKS
+-- ==========================================
+local WalkStartPos = nil
+local QuestCount = 0
+local ApproachHold = 0 -- set while we stand next to a bell / butterfly / Santa
+local Place = { sent = 0, err = 0, t0 = os.clock(), kind = "common",
+    pos = Vector3.new(-28, 53.681572, -166) }
+local Auto = {
+    anchor = { status = "off", count = 0 },
+    present = { status = "off", count = 0, fails = 0, lastNumber = nil },
+    addToggle = nil, -- set by the UI, adds a checkbox for a newly seen biome
+    pos = Vector3.new(-67, 55, -59), -- where presents can be opened (near Santa)
+    wait = 0.8,                      -- pause after the teleport before the claim
+    busy = false,                    -- true while we are at Santa
+    cd = nil,                        -- present cooldown learned from the game (seconds)
+}
+local Boost = {}  -- filled by the Milestone Boost block
+local Move = { jumps = 0, jps = 0, sps = 0, jr = 0, phase = "walk", phaseT = os.clock() }
+local JumpChk = { base = nil, j0 = 0, pin = nil, note = "waiting for data", ratio = {}, t0 = os.clock() }
+local JUMP_MODES = { "key", "state", "both", "prop" }
+local function teleportTo(hrp, p)
+    hrp.CFrame = CFrame.new(p + Vector3.new(0, 2, 0))
+    hrp.AssemblyLinearVelocity = Vector3.zero
+end
+function Auto.left(kind)
+    local s = math.max(0, Extra.Timers[kind] - os.time())
+    return string.format("%02d:%02d", math.floor(s / 60), s % 60)
+end
+-- returns true only when the server confirmed the action (plus the raw results)
+function Auto.call(kind, folderName, ...)
+    local info = Auto[kind]
+    local folder = RemotesFolder:FindFirstChild(folderName)
+    local rf = folder and folder:FindFirstChild("RemoteFunction")
+    if not rf then
+        info.status = "remote not found"
+        return false
+    end
+    local args = table.pack(...)
+    local ok, res, extra = pcall(function()
+        return rf:InvokeServer(table.unpack(args, 1, args.n))
+    end)
+    local good = ok and res ~= nil and res ~= false
+    if good and type(res) == "table" and (res.success == false or res.ok == false) then good = false end
+    local text = string.format("%s | %s | %s", tostring(ok), fmtArgs(res), fmtArgs(extra))
+    if good or text ~= info.lastText or State.DebugLog then
+        print("[auto] " .. folderName .. " -> " .. text)
+    end
+    info.lastText = text
+    if good then
+        info.count += 1
+        info.status = "done"
+    else
+        info.status = "refused: " .. tostring(extra or res):sub(1, 40)
+    end
+    return good, res, extra
+end
+track(Player.CharacterAdded:Connect(function()
+    WalkStartPos = nil
+end))
+-- ==========================================
+-- BACKGROUND AUTOMATION LOOPS (own scope)
+-- ==========================================
+do
+    local BlocksFolder = workspace:FindFirstChild("Blocks")
+    -- 0. Anti-AFK
+    track(Player.Idled:Connect(function()
+        if Destroyed or not Preferences.AntiAFK then return end
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(Vector2.new())
+        end)
+    end))
+    -- 1. Auto-collect money
+    if BlockEvent then
+        track(BlockEvent.OnClientEvent:Connect(function(action, data)
+            if Destroyed or not State.Money then return end
+            if action == "dropCurrency" and type(data) == "table" and type(data.drops) == "table" then
+                local uids = {}
+                for _, dropInfo in pairs(data.drops) do
+                    if type(dropInfo) == "table" and type(dropInfo.uid) == "number" then
+                        table.insert(uids, dropInfo.uid)
+                    end
+                end
+                if #uids > 0 then
+                    task.wait(0.08)
+                    if not Destroyed and State.Money then
+                        BlockEvent:FireServer("collectDrops", uids)
+                    end
+                end
+            end
+        end))
+    end
+    -- 2. Auto-farm cubes
+    local function getBlocks()
+        if BlocksFolder and BlocksFolder.Parent then return BlocksFolder end
+        BlocksFolder = workspace:FindFirstChild("Blocks")
+        return BlocksFolder
+    end
+    track(task.spawn(function()
+        while not Destroyed do
+            local folder = State.Cubes and BlockEvent and getBlocks()
+            if folder then
+                for _, blockModel in ipairs(folder:GetChildren()) do
+                    if Destroyed or not State.Cubes then break end
+                    if blockModel.Parent == folder and blockModel:IsA("Model") and blockModel:FindFirstChild("Base") then
+                        BlockEvent:FireServer("playerBlockPickedUp", blockModel.Name, nil)
+                        task.wait(0.08)
+                    end
+                end
+                task.wait(0.25)
+            else
+                task.wait(0.5)
+            end
+        end
+    end))
+    -- 3. Crates auto-buy
+    track(task.spawn(function()
+        while not Destroyed do
+            if State.Buy and CrateFunc then
+                local active = {}
+                for _, r in ipairs(Rarities) do
+                    if State[r.Name] then table.insert(active, r.Key) end
+                end
+                if #active > 0 then
+                    for _, crateKey in ipairs(active) do
+                        if Destroyed or not State.Buy then break end
+                        for slot = 1, 6 do
+                            if Destroyed or not State.Buy then break end
+                            local success = pcall(function()
+                                return CrateFunc:InvokeServer("buy", slot, crateKey)
+                            end)
+                            task.wait(0.2)
+                            if not success then break end
+                        end
+                    end
+                    task.wait(2)
+                else
+                    task.wait(0.5)
+                end
+            else
+                task.wait(0.5)
+            end
+        end
+    end))
+    -- 4. Crates auto-claim
+    track(task.spawn(function()
+        while not Destroyed do
+            if State.Claim and CrateFunc then
+                for slot = 1, 6 do
+                    if Destroyed or not State.Claim then break end
+                    pcall(function() CrateFunc:InvokeServer("claim", slot) end)
+                    task.wait(0.25)
+                end
+                task.wait(5)
+            else
+                task.wait(0.5)
+            end
+        end
+    end))
+    -- 5. Gentle auto-upgrade
+    local FALLBACK_NODES = {
+        "H00", "H03", "H06", "H07", "H08", "H09", "H10", "H11", "H12", "H13", "H14", "H15", "H18", "H19", "H20", "H21", "H23",
+        "K01", "K02", "K03", "K04", "K05", "K06", "K07", "K08", "K09", "K10", "K11", "K12", "K13", "K14", "K15", "K16", "K17", "K18", "K19", "K20", "K21", "K22",
+        "Q01", "Q02", "Q03", "Q04", "Q05", "Q06", "Q07", "Q08", "Q09", "Q10", "Q11", "Q12", "Q13", "Q14", "Q15",
+        "S01", "S02", "S03", "S04", "S05", "S06", "S07", "S08", "S09", "S10", "S11", "S12", "S13", "S14", "S15", "S16", "S17", "S18", "S19", "S20", "S21",
+        "hexedLuck", "runicLuck", "sub_moonlit_fortune_1", "sub_moonlit_fortune_2", "sub_moonlit_fortune_3",
+        "unlockCrates", "unlockDailyQuests", "unlockFog", "unlockHardRecurring", "unlockIndex", "unlockMediumRecurring", "unlockMilestones", "unlockStats", "unlockWeeklyQuests",
+        "workers_and_crates_root", "sub_better_deliveries_1", "sub_better_deliveries_2", "sub_better_deliveries_3", "sub_better_deliveries_4", "sub_better_deliveries_5",
+        "sub_extra_hands", "sub_faster_unboxing_1", "sub_faster_unboxing_2", "sub_faster_unboxing_3", "sub_larger_stock_1", "sub_larger_stock_2",
+        "sub_lucky_crates_1", "sub_lucky_crates_2", "sub_lucky_crates_3", "sub_parallel_opening_1", "sub_parallel_opening_2", "sub_reserved_stock",
+        "sub_worker_speed_1", "sub_worker_speed_2", "sub_worker_speed_3",
+        "workshop_root", "sub_auto_run", "sub_recipe_focus_1", "sub_recipe_focus_2", "sub_recipe_focus_3", "sub_recipe_focus_4",
+        "luck_root", "sub_earlier_fortune_1", "sub_earlier_fortune_2", "sub_earlier_fortune_3", "sub_earlier_omega_1", "sub_earlier_omega_2", "sub_earlier_omega_3",
+        "sub_greater_fortune_1", "sub_greater_fortune_2", "sub_greater_fortune_3", "sub_greater_omega_1", "sub_greater_omega_2", "sub_greater_omega_3",
+        "sub_lucky_spawn", "sub_more_cash_1", "sub_more_cash_2", "sub_more_cash_3", "sub_omega_spawn",
+        "biome_mastery_root", "sub_rare_horizons_1", "sub_rare_horizons_2", "sub_rare_horizons_3", "sub_rare_world_bleed", "sub_time_bleed", "sub_weather_bleed",
+        "sub_world_anchor", "sub_world_anchor_2", "sub_world_bleed",
+        "mutation_lab_root", "sub_chromatic_frequency_1", "sub_chromatic_frequency_2", "sub_chromatic_frequency_3",
+        "sub_inverted_frequency_1", "sub_inverted_frequency_2", "sub_inverted_frequency_3",
+        "production_root", "sub_absorbing_boots", "sub_ascender_1", "sub_ascender_2", "sub_ascender_3", "sub_charged_ascension", "sub_double_ascension",
+        "sub_magnetic_reach_1", "sub_magnetic_reach_2", "sub_magnetic_reach_3", "sub_twin_spawn_1", "sub_twin_spawn_2", "sub_twin_spawn_3"
+    }
+    local function loadAllUpgradeNodes()
+        local nodes, seen = {}, {}
+        local function addNode(id)
+            if type(id) == "string" and not seen[id] then
+                seen[id] = true
+                table.insert(nodes, id)
+            end
+        end
+        local ok, configModule = pcall(function()
+            local src = ReplicatedStorage:FindFirstChild("Source")
+            local shared = src and src:FindFirstChild("shared")
+            local configs = shared and shared:FindFirstChild("configs")
+            local upgMod = configs and configs:FindFirstChild("upgradeConfig")
+            return upgMod and require(upgMod) or nil
+        end)
+        if ok and type(configModule) == "table" then
+            for _, sectionData in pairs(configModule) do
+                if type(sectionData) == "table" then
+                    for nodeId in pairs(sectionData) do addNode(nodeId) end
+                end
+            end
+        end
+        for _, id in ipairs(FALLBACK_NODES) do addNode(id) end
+        table.sort(nodes, function(a, b)
+            local aRoot = a:sub(-5) == "_root"
+            local bRoot = b:sub(-5) == "_root"
+            if aRoot ~= bRoot then return aRoot end
+            return a < b
+        end)
+        return nodes
+    end
+    local ALL_UPGRADE_NODES = loadAllUpgradeNodes()
+    track(task.spawn(function()
+        local idx = 1
+        while not Destroyed do
+            if State.Upgrade and UpgradeTreeEvent and #ALL_UPGRADE_NODES > 0 then
+                for _ = 1, 2 do
+                    if Destroyed or not State.Upgrade then break end
+                    local nodeId = ALL_UPGRADE_NODES[idx]
+                    if nodeId then
+                        UpgradeTreeEvent:FireServer("purchaseNode", nodeId)
+                    end
+                    idx = (idx % #ALL_UPGRADE_NODES) + 1
+                end
+                task.wait(0.25)
+            else
+                task.wait(0.5)
+            end
+        end
+    end))
+    -- 6. Auto-claim quests and milestones (event driven + slow sweep)
+    local function loadAllQuestIds()
+        local ids, seen = {}, {}
+        local questConfigsInst = waitPath(ReplicatedStorage, { "Source", "shared", "configs", "questConfigs" }, 5)
+        local questsFolder = questConfigsInst and questConfigsInst:FindFirstChild("quests")
+        if questsFolder then
+            for _, item in ipairs(questsFolder:GetDescendants()) do
+                if item:IsA("ModuleScript") and not seen[item.Name] then
+                    seen[item.Name] = true
+                    table.insert(ids, item.Name)
+                end
+            end
+        end
+        table.sort(ids, function(a, b)
+            local aMil = a:sub(1, 10) == "milestone_"
+            local bMil = b:sub(1, 10) == "milestone_"
+            if aMil ~= bMil then return aMil end
+            return a < b
+        end)
+        return ids
+    end
+    local ALL_QUEST_IDS = loadAllQuestIds()
+    QuestCount = #ALL_QUEST_IDS
+    local RecentQuestCooldown = {}
+    local CLAIM_SWEEP_GAP = 45
+    if QuestEvent then
+        local seenActions = {}
+        track(QuestEvent.OnClientEvent:Connect(function(action, payload)
+            if Destroyed then return end
+            local name = tostring(action)
+            seenActions[name] = (seenActions[name] or 0) + 1
+            if State.DebugLog or seenActions[name] <= 2 then
+                local okj, text = pcall(function() return HttpService:JSONEncode(payload) end)
+                print("[qevt] " .. name .. " " .. (okj and text or tostring(payload)):sub(1, 300))
+            end
+            if type(action) == "string" and action:lower():find("claim") and type(payload) == "string" then
+                RecentQuestCooldown[payload] = os.clock() + 1.5
+            end
+            if type(payload) == "table" and State.AutoQuests then
+                for id, info in pairs(payload) do
+                    if type(id) == "string" and type(info) == "table" then
+                        if (info.completed == true or info.ready == true or info.canClaim == true)
+                            and info.claimed ~= true and info.Claimed ~= true then
+                            local cd = RecentQuestCooldown[id]
+                            if not cd or os.clock() >= cd then
+                                RecentQuestCooldown[id] = os.clock() + 3
+                                pcall(function() QuestEvent:FireServer("claim", id) end)
+                            end
+                        end
+                    end
+                end
+            end
+        end))
+    end
+    track(task.spawn(function()
+        local nextSweep = 0
+        while not Destroyed do
+            if State.AutoQuests and QuestEvent and #ALL_QUEST_IDS > 0 then
+                if os.clock() >= nextSweep then
+                    for _, questId in ipairs(ALL_QUEST_IDS) do
+                        if Destroyed or not State.AutoQuests then break end
+                        local cd = RecentQuestCooldown[questId]
+                        if not cd or os.clock() >= cd then
+                            pcall(function() QuestEvent:FireServer("claim", questId) end)
+                            task.wait(0.08)
+                        end
+                    end
+                    nextSweep = os.clock() + CLAIM_SWEEP_GAP
+                end
+                task.wait(0.5)
+            else
+                nextSweep = 0
+                task.wait(0.5)
+            end
+        end
+    end))
+    -- 6b. Auto-place custom cubes (BLOCK_SPAWNING:FireServer("placeBlock", type, CFrame))
+    track(task.spawn(function()
+        local nextAt = 0
+        while not Destroyed do
+            if State.Place and BlockEvent then
+                local now = os.clock()
+                if now >= nextAt then
+                    nextAt = now + Preferences.PlaceMs / 1000
+                    local j = Preferences.PlaceJitter
+                    local x = Place.pos.X + (j > 0 and math.random(-j, j) or 0)
+                    local z = Place.pos.Z + (j > 0 and math.random(-j, j) or 0)
+                    local ok = pcall(function()
+                        BlockEvent:FireServer("placeBlock", Place.kind, CFrame.new(x, Place.pos.Y, z))
+                    end)
+                    if ok then Place.sent += 1 else Place.err += 1 end
+                end
+                task.wait(0.02)
+            else
+                task.wait(0.3)
+            end
+        end
+    end))
+end
+-- ==========================================
+-- WORLD ANCHOR + SANTA PRESENTS (own scope)
+-- ==========================================
+do
+    -- listen to Santa events (diagnostics only: first events are printed to F9)
+    do
+        local sf = RemotesFolder:FindFirstChild("SANTA")
+        local ev = sf and sf:FindFirstChild("RemoteEvent")
+        if ev then
+            local n = 0
+            track(ev.OnClientEvent:Connect(function(...)
+                n += 1
+                if n <= 8 or State.DebugLog then print("[santa evt] " .. fmtArgs(...)) end
+            end))
+        end
+    end
+    -- ---------- global present counter (live text on the present pile + menu text) ----------
+    local PRESENT_STEP, PRESENT_LAST = 5000, 50000
+    local function nextPresentTarget(count)
+        local c = count or 0
+        local t = (math.floor(c / PRESENT_STEP) + 1) * PRESENT_STEP
+        if t > PRESENT_LAST then return nil end
+        return t
+    end
+    local Counter = {
+        labels = {}, scanning = false, scanT = -100, value = nil, valueT = 0,
+        samples = {}, sampleT = 0, timerLabel = nil, timerScanT = -100,
+    }
+    -- a separate label near this one that only contains a number like "#10,719"
+    local function numberNear(l)
+        local p = l.Parent
+        for _ = 1, 3 do
+            if not p then break end
+            for _, s in ipairs(p:GetDescendants()) do
+                if s ~= l and (s:IsA("TextLabel") or s:IsA("TextButton")) then
+                    local st = labelText(s)
+                    if st then
+                        local d = st:gsub(",", ""):match("^%s*#?(%d+)%s*$")
+                        if d and #d >= 3 then return tonumber(d) end
+                    end
+                end
+            end
+            if p:IsA("LayerCollector") then break end
+            p = p.Parent
+        end
+        return nil
+    end
+    -- number of presents opened by everyone, or nil if this label is not the counter
+    local function labelCount(l)
+        local t = labelText(l)
+        if not t then return nil end
+        if not (t:find("opened by everyone", 1, true) or t:find("presents opened", 1, true)) then return nil end
+        local digits = t:gsub(",", ""):match("(%d+)")
+        if digits then return tonumber(digits) end
+        return numberNear(l)
+    end
+    local function parseClock(t)
+        local m, s = t:match("(%d+):(%d+)")
+        if m and s then return tonumber(m) * 60 + tonumber(s) end
+        return nil
+    end
+    -- collects ALL counter labels (menu text can be stale, the pile text is live)
+    local function scanForCounter(force)
+        if Counter.scanning then return end
+        local now = os.clock()
+        if not force and now - Counter.scanT < 10 then return end
+        Counter.scanning = true
+        Counter.scanT = now
+        track(task.spawn(function()
+            local found, seen = {}, {}
+            local function consider(inst)
+                if seen[inst] then return end
+                if (inst:IsA("TextLabel") or inst:IsA("TextButton")) and labelCount(inst) then
+                    seen[inst] = true
+                    found[#found + 1] = inst
+                end
+            end
+            local function scanRoot(root)
+                for _, x in ipairs(root:GetDescendants()) do consider(x) end
+            end
+            pcall(function()
+                if PlayerGui then scanRoot(PlayerGui) end
+                local nWorld = 0
+                local doneGui = {}
+                local parts = workspace:GetPartBoundsInRadius(Auto.pos, 120)
+                for _, part in ipairs(parts) do
+                    local pool = part:GetDescendants()
+                    if part.Parent and part.Parent ~= workspace then
+                        for _, sib in ipairs(part.Parent:GetChildren()) do pool[#pool + 1] = sib end
+                    end
+                    for _, g in ipairs(pool) do
+                        if (g:IsA("BillboardGui") or g:IsA("SurfaceGui")) and not doneGui[g] then
+                            doneGui[g] = true
+                            local before = #found
+                            scanRoot(g)
+                            nWorld += #found - before
+                        end
+                    end
+                end
+                if nWorld == 0 then
+                    -- slow full scan of the workspace (guis only)
+                    local n = 0
+                    for _, d in ipairs(workspace:GetDescendants()) do
+                        if Destroyed then break end
+                        if (d:IsA("SurfaceGui") or d:IsA("BillboardGui")) and not doneGui[d] then
+                            doneGui[d] = true
+                            local before = #found
+                            scanRoot(d)
+                            if #found > before then break end
+                        end
+                        n += 1
+                        if n % 4000 == 0 then task.wait() end
+                    end
+                end
+            end)
+            local list = {}
+            local t = os.clock()
+            for _, inst in ipairs(found) do
+                local rec
+                for _, old in ipairs(Counter.labels) do
+                    if old.inst == inst then
+                        rec = old
+                        break
+                    end
+                end
+                list[#list + 1] = rec or { inst = inst, val = nil, at = t }
+            end
+            Counter.labels = list
+            Counter.scanning = false
+        end))
+    end
+    -- live global counter: max over all labels that changed recently, nil if unknown
+    local function readPresentCount()
+        local now = os.clock()
+        local best, alive = nil, 0
+        for _, rec in ipairs(Counter.labels) do
+            local l = rec.inst
+            if l and l.Parent then
+                alive += 1
+                local v = labelCount(l)
+                if v then
+                    if v ~= rec.val then rec.val, rec.at = v, now end
+                    if now - rec.at < 180 and (not best or v > best) then best = v end
+                end
+            end
+        end
+        if alive == 0 or (not best and now - Counter.scanT > 60) then
+            scanForCounter(false)
+        end
+        if best then
+            Counter.value, Counter.valueT = best, now
+        end
+        return best
+    end
+    local function sampleCounter()
+        local now = os.clock()
+        if now - Counter.sampleT < 5 then return end
+        local c = readPresentCount()
+        if not c then return end
+        Counter.sampleT = now
+        local s = Counter.samples
+        s[#s + 1] = { t = now, c = c }
+        while #s > 0 and now - s[1].t > 900 do table.remove(s, 1) end
+    end
+    -- presents per second over the last minutes (nil if unknown)
+    local function presentRate()
+        local s = Counter.samples
+        if #s < 2 then return nil end
+        local a, b = s[1], s[#s]
+        if b.t - a.t < 60 or b.c <= a.c then return nil end
+        return (b.c - a.c) / (b.t - a.t)
+    end
+    -- "until your next present" timer (HUD or the text above the pile)
+    local function clockNear(l)
+        local p = l.Parent
+        for _ = 1, 3 do
+            if not p then break end
+            for _, s in ipairs(p:GetDescendants()) do
+                if s ~= l and s:IsA("TextLabel") then
+                    local st = labelText(s)
+                    local clk = st and st:match("^%s*(%d+:%d+)%s*$")
+                    if clk then return parseClock(clk) end
+                end
+            end
+            if p:IsA("LayerCollector") then break end
+            p = p.Parent
+        end
+        return nil
+    end
+    local function findTimerLabel()
+        local function scan(root)
+            for _, x in ipairs(root:GetDescendants()) do
+                if x:IsA("TextLabel") then
+                    local t = labelText(x)
+                    if t and (t:find("until your next present", 1, true) or t:find("next present in", 1, true)) then
+                        return x
+                    end
+                end
+            end
+            return nil
+        end
+        local l = PlayerGui and scan(PlayerGui)
+        if l then return l end
+        for _, rec in ipairs(Counter.labels) do
+            local root = rec.inst
+            while root and root.Parent and not root:IsA("LayerCollector") do root = root.Parent end
+            if root and root:IsA("LayerCollector") then
+                l = scan(root)
+                if l then return l end
+            end
+        end
+        return nil
+    end
+    -- seconds until we can open the next present, nil if unknown / ready
+    local function readNextPresentSeconds()
+        local now = os.clock()
+        local l = Counter.timerLabel
+        if not (l and l.Parent) then
+            Counter.timerLabel = nil
+            if now - Counter.timerScanT > 15 then
+                Counter.timerScanT = now
+                local okf, found = pcall(findTimerLabel)
+                if okf then Counter.timerLabel = found end
+                l = Counter.timerLabel
+            end
+            if not l then return nil end
+        end
+        local t = labelText(l) or ""
+        local s = parseClock(t)
+        if s then return s end
+        return clockNear(l)
+    end
+    local function presentCooldownSecs()
+        return Auto.cd or Preferences.PresentCooldown
+    end
+    -- plan: "claim" (open now), "save" (do not claim, it would block the target), "hold" (wait at Santa)
+    local function planPresent(c)
+        if not (State.PresentTargets and c) then return "claim" end
+        local target = nextPresentTarget(c)
+        if not target then return "claim" end
+        local missing = target - 1 - c
+        if missing <= Preferences.PresentWindow then return "hold", target, missing end
+        if State.PresentSave then
+            local rate = presentRate() or 0.4
+            local eta = missing / math.max(rate, 0.02)
+            if eta <= presentCooldownSecs() + 120 then return "save", target, missing end
+        end
+        return "claim", target, missing
+    end
+    -- World Anchor loop (also adds checkboxes for newly seen biomes)
+    track(task.spawn(function()
+        local lastMap, mapSince = nil, os.clock()
+        while not Destroyed do
+            local map = CurMap
+            if map ~= lastMap then
+                lastMap, mapSince = map, os.clock()
+            end
+            if Auto.addToggle and Extra.Anchor[map] == nil and map ~= "?" and map ~= "" and map ~= "nil" then
+                Extra.Anchor[map] = false
+                Auto.addToggle(map)
+                saveConfig()
+            end
+            if not State.AutoAnchor then
+                Auto.anchor.status = "off"
+            elseif os.time() < Extra.Timers.anchor then
+                if Auto.anchor.status == "off" then Auto.anchor.status = "waiting" end
+            elseif Extra.Anchor[map] ~= true then
+                Auto.anchor.status = "ready, waiting for a selected biome"
+            elseif os.clock() - mapSince >= 3 then
+                local good = Auto.call("anchor", "POWERS", "use", "worldAnchor")
+                Extra.Timers.anchor = os.time() + (good and 3600 or 20)
+                if good then writeConfig() end
+            end
+            task.wait(1)
+        end
+    end))
+    -- one full present cycle: go to Santa, optionally wait for a winning number, claim, go back
+    local function presentCycle()
+        local good, secs, skipRetry = false, nil, nil
+        Auto.busy = true
+        local okRun, errRun = pcall(function()
+            local _, hrp = getAlive()
+            if not hrp then error("no character") end
+            local back = hrp.CFrame
+            local function goSanta()
+                local _, h = getAlive()
+                if h and (h.Position - Auto.pos).Magnitude > 12 then
+                    h.CFrame = CFrame.new(Auto.pos + Vector3.new(0, 2, 0))
+                    h.AssemblyLinearVelocity = Vector3.zero
+                end
+            end
+            local function goBack()
+                local _, h = getAlive()
+                if h then
+                    h.CFrame = back
+                    h.AssemblyLinearVelocity = Vector3.zero
+                end
+            end
+            Auto.present.status = "at Santa"
+            ApproachHold = os.clock() + 12
+            goSanta()
+            task.wait(Auto.wait)
+            -- the game still shows a countdown: do not send a claim that will be refused
+            local left = readNextPresentSeconds()
+            if left and left >= 3 then
+                skipRetry = left + 2
+                Auto.present.status = "not ready yet"
+                goBack()
+                return
+            end
+            local targetNum, seen = nil, nil
+            if State.PresentTargets then
+                local t0 = os.clock()
+                while not Destroyed and not readPresentCount() and os.clock() - t0 < 6 do
+                    ApproachHold = os.clock() + 12
+                    task.wait(0.2)
+                end
+                local deadline = os.clock() + Preferences.PresentWaitMin * 60
+                while not Destroyed and State.AutoPresents and State.PresentTargets do
+                    ApproachHold = os.clock() + 6
+                    local c = readPresentCount()
+                    if not c then
+                        print("[presents] live counter not readable, opening without catching a number")
+                        break
+                    end
+                    seen = c
+                    local plan, target, missing = planPresent(c)
+                    if plan == "save" then
+                        skipRetry = 45
+                        Auto.present.status = string.format("saving for #%d (%d to go)", target, missing)
+                        goBack()
+                        return
+                    end
+                    if plan ~= "hold" then break end
+                    if missing <= Preferences.PresentLead then
+                        targetNum = target
+                        break
+                    end
+                    if os.clock() > deadline then
+                        print("[presents] gave up waiting for #" .. target)
+                        break
+                    end
+                    Auto.present.status = string.format("holding for #%d (now %d, %d to go)", target, c, missing)
+                    goSanta()
+                    task.wait()
+                end
+            end
+            if Destroyed or not State.AutoPresents then
+                goBack()
+                return
+            end
+            Auto.present.status = "claiming"
+            local res
+            good, res = Auto.call("present", "SANTA", "claim")
+            if good then
+                local num = type(res) == "table" and tonumber(res.number) or nil
+                Auto.present.lastNumber = num
+                print(string.format("[presents] claimed | got #%s | counter seen before %s | target %s | result %s",
+                    tostring(num), tostring(seen), tostring(targetNum), fmtArgs(res)))
+                if num and num % PRESENT_STEP == 0 then
+                    print("[presents] WINNING NUMBER #" .. num)
+                end
+                task.wait(0.8)
+                secs = readNextPresentSeconds()
+            else
+                task.wait(0.3)
+                local l2 = readNextPresentSeconds()
+                if l2 and l2 >= 3 then skipRetry = l2 + 2 end
+            end
+            goBack()
+        end)
+        Auto.busy = false
+        ApproachHold = os.clock() + 0.5
+        if not okRun then
+            Auto.present.status = "error"
+            warn("[AutoFarm] presents: " .. tostring(errRun))
+        end
+        if good then
+            Auto.present.fails = 0
+            local waitSecs = Preferences.PresentCooldown
+            if secs and secs >= 600 and secs <= 3600 then
+                waitSecs = secs + 2
+                Auto.cd = secs + 2
+            end
+            Extra.Timers.present = os.time() + waitSecs
+            writeConfig()
+        elseif skipRetry then
+            Extra.Timers.present = os.time() + math.floor(skipRetry)
+        else
+            Auto.present.fails += 1
+            Extra.Timers.present = os.time() + math.min(30 * Auto.present.fails, 300)
+        end
+    end
+    track(task.spawn(function()
+        while not Destroyed do
+            if not State.AutoPresents then
+                Auto.present.status = "off"
+            else
+                sampleCounter()
+                if os.time() < Extra.Timers.present then
+                    Auto.present.status = "waiting"
+                else
+                    local c = readPresentCount()
+                    local plan, target, missing = planPresent(c)
+                    if plan == "save" then
+                        Auto.present.status = string.format("saving for #%d (%d to go)", target, missing)
+                    else
+                        presentCycle()
+                    end
+                end
+            end
+            task.wait(1)
+        end
+    end))
+    local function testPresentCounter()
+        Counter.labels = {}
+        scanForCounter(true)
+        local t0 = os.clock()
+        repeat task.wait(0.3) until not Counter.scanning or os.clock() - t0 > 25
+        if #Counter.labels == 0 then
+            print("[presents test] counter text NOT found (stand next to Santa and try again)")
+            return
+        end
+        for i, rec in ipairs(Counter.labels) do
+            local l = rec.inst
+            print(string.format("[presents test] label %d: %s", i, l:GetFullName()))
+            print(string.format("[presents test]   text: %s | parsed: %s", tostring(l.Text), tostring(labelCount(l))))
+        end
+        local c = readPresentCount()
+        local rate = presentRate()
+        local plan, target, missing = planPresent(c)
+        print("[presents test] live counter = " .. tostring(c) .. " | next target = " .. tostring(nextPresentTarget(c or 0)))
+        print("[presents test] rate per min = " .. (rate and string.format("%.1f", rate * 60) or "unknown (wait 1+ min with Auto presents ON)"))
+        print("[presents test] next present timer (sec) = " .. tostring(readNextPresentSeconds()))
+        print("[presents test] plan = " .. tostring(plan) .. " | target " .. tostring(target) .. " | missing " .. tostring(missing))
+    end
+    -- exports for the UI / overlay
+    Auto.counter = Counter
+    Auto.presentRate = presentRate
+    Auto.nextTarget = nextPresentTarget
+    Auto.testCounter = testPresentCounter
+end
+-- ==========================================
+-- MILESTONE PHYSICS FARM (Walk, Jump, Noclip) (own scope)
+-- ==========================================
+do
+    local NoclipParts, NoclipChar, NoclipNext = {}, nil, 0
+    track(RunService.Stepped:Connect(function()
+        if Destroyed or not State.Noclip then return end
+        local char = Player.Character
+        if not char then return end
+        local now = os.clock()
+        if char ~= NoclipChar or now >= NoclipNext then
+            NoclipChar = char
+            NoclipNext = now + 1.5
+            NoclipParts = {}
+            for _, part in ipairs(char:GetDescendants()) do
+                if part:IsA("BasePart") then NoclipParts[#NoclipParts + 1] = part end
+            end
+        end
+        for i = 1, #NoclipParts do
+            local part = NoclipParts[i]
+            if part.Parent and part.CanCollide then
+                part.CanCollide = false
+                NoclipTouched[part] = true
+            end
+        end
+    end))
+    local WalkAngle = 0
+    local accT, accD, accJ = 0, 0, 0
+    local lastFlat = nil
+    local lastJumpAt = 0
+    local jumpStateConn = nil
+    local seenMap, seenChar, settleUntil, homePending = nil, nil, 0, true
+    local safePos, safeT, airSince = nil, 0, nil
+    local dirSign, stuckT, stuckPos = 1, 0, nil
+    local wasHold = false
+    -- script-side jump counter: counts Jumping state entries (one connection, rebound on respawn)
+    local function bindJumpCounter(char)
+        if jumpStateConn then
+            jumpStateConn:Disconnect()
+            jumpStateConn = nil
+        end
+        if not char then return end
+        local hum = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 5)
+        if not hum or Destroyed then return end
+        jumpStateConn = track(hum.StateChanged:Connect(function(_, newState)
+            if newState == Enum.HumanoidStateType.Jumping then
+                Move.jumps += 1
+                accJ += 1
+            end
+        end))
+    end
+    track(Player.CharacterAdded:Connect(function(char)
+        lastFlat = nil
+        task.spawn(bindJumpCounter, char)
+    end))
+    if Player.Character then
+        task.spawn(bindJumpCounter, Player.Character)
+    end
+    -- how many jump requests the input system saw
+    track(UserInputService.JumpRequest:Connect(function()
+        Move.jr += 1
+    end))
+    -- ---------- jump methods ----------
+    local VIM = nil
+    pcall(function() VIM = game:GetService("VirtualInputManager") end)
+    local function pressSpace()
+        if not VIM then return false end
+        local ok = pcall(function()
+            VIM:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+        end)
+        if ok then
+            task.delay(0.05, function()
+                pcall(function() VIM:SendKeyEvent(false, Enum.KeyCode.Space, false, game) end)
+            end)
+        end
+        return ok
+    end
+    local function doJumpNow(hum)
+        local mode = JUMP_MODES[Preferences.JumpMode] or "key"
+        local used = false
+        if mode == "key" or mode == "both" then used = pressSpace() end
+        if mode == "prop" then
+            hum.Jump = true
+            used = true
+        end
+        if mode == "state" or mode == "both" or not used then
+            hum:ChangeState(Enum.HumanoidStateType.Jumping)
+            hum.Jump = true
+        end
+    end
+    -- optional override of the jump power (0 = leave the game's own value alone)
+    local function applyJumpPower(hum)
+        local ov = Preferences.JumpPowerOv
+        if ov > 0 then
+            if jumpHum ~= hum then
+                restoreJump()
+                jumpHum = hum
+                origUseJump = hum.UseJumpPower
+                origJumpPower = hum.JumpPower
+            end
+            if not hum.UseJumpPower then hum.UseJumpPower = true end
+            if hum.JumpPower ~= ov then hum.JumpPower = ov end
+        elseif jumpHum then
+            restoreJump()
+        end
+    end
+    -- ---------- read the Jump progress from the Pins panel (server-side truth) ----------
+    local function parseCompact(s)
+        if not s then return nil end
+        s = s:lower():gsub(",", ""):gsub("%s", "")
+        local num, suf = s:match("^([%d%.]+)([kmb]?)$")
+        local n = tonumber(num)
+        if not n then return nil end
+        local mult = ({ k = 1e3, m = 1e6, b = 1e9 })[suf] or 1
+        return n * mult
+    end
+    local function pinProgress(l)
+        local t = labelText(l)
+        if not t then return nil end
+        t = t:gsub("\194\160", " ")
+        local a, b = t:match("^%s*([%d%.,]+%s*[kmb]?)%s*/%s*([%d%.,]+%s*[kmb]?)%s*$")
+        if not a then return nil end
+        return parseCompact(a), parseCompact(b)
+    end
+    local function isShown(inst)
+        local p = inst
+        while p and p ~= PlayerGui do
+            if p:IsA("GuiObject") and not p.Visible then return false end
+            if p:IsA("LayerCollector") and not p.Enabled then return false end
+            p = p.Parent
+        end
+        return true
+    end
+    local Pin = { label = nil, scanT = -100 }
+    local function isGoalLabel(d)
+        if not (d:IsA("TextLabel") or d:IsA("TextButton")) then return false end
+        local v, goal = pinProgress(d)
+        return v ~= nil and goal ~= nil and goal >= 9.9e6 and goal <= 10.1e6
+    end
+    local function findJumpPin()
+        if not PlayerGui then return nil end
+        local cands = {}
+        for _, x in ipairs(PlayerGui:GetDescendants()) do
+            if x:IsA("TextLabel") or x:IsA("TextButton") then
+                if isGoalLabel(x) and isShown(x) then cands[#cands + 1] = x end
+            end
+        end
+        -- best: a candidate that sits near a "jump ... million" caption
+        for _, x in ipairs(PlayerGui:GetDescendants()) do
+            if x:IsA("TextLabel") then
+                local t = labelText(x)
+                if t and t:find("jump", 1, true) and (t:find("million", 1, true) or t:find("10m", 1, true)) and isShown(x) then
+                    local p = x.Parent
+                    for _ = 1, 4 do
+                        if not p then break end
+                        for _, c in ipairs(cands) do
+                            if c:IsDescendantOf(p) then return c end
+                        end
+                        p = p.Parent
+                    end
+                end
+            end
+        end
+        if #cands == 1 then return cands[1] end
+        if #cands > 1 then JumpChk.note = "ambiguous pins (" .. #cands .. " labels with /10M)" end
+        return nil
+    end
+    local function readJumpPin()
+        local now = os.clock()
+        local l = Pin.label
+        if not (l and l.Parent and isShown(l)) then
+            Pin.label = nil
+            if now - Pin.scanT > 10 then
+                Pin.scanT = now
+                local okf, found = pcall(findJumpPin)
+                if okf then Pin.label = found end
+                l = Pin.label
+            end
+            if not l then return nil end
+        end
+        local v = pinProgress(l)
+        return v
+    end
+    local function moveStep(dt)
+        if Destroyed then return end
+        local hum, hrp = getAlive()
+        if not hum then
+            lastFlat = nil
+            stuckPos = nil
+            return
+        end
+        local now = os.clock()
+        local pos = hrp.Position
+        -- stats (studs/s measured on the XZ plane)
+        if lastFlat then
+            local dx, dz = pos.X - lastFlat.X, pos.Z - lastFlat.Z
+            local d = math.sqrt(dx * dx + dz * dz)
+            if d < 30 then accD += d end
+        end
+        lastFlat = pos
+        accT += dt
+        if accT >= 1 then
+            Move.sps, Move.jps = accD / accT, accJ / accT
+            accT, accD, accJ = 0, 0, 0
+        end
+        -- respawn / map change: settle, reset center, maybe go home
+        local char = hrp.Parent
+        if char ~= seenChar then
+            seenChar = char
+            WalkStartPos, safePos, airSince = nil, nil, nil
+            settleUntil = now + 1.5
+            homePending = true
+        end
+        if CurMap ~= seenMap then
+            seenMap = CurMap
+            WalkStartPos, safePos, airSince = nil, nil, nil
+            settleUntil = now + 2.5
+            homePending = true
+        end
+        if not State.AutoWalk and not State.AutoJump then
+            homePending = false
+            stuckPos = nil
+            if walkHum then restoreWalk() end
+            if jumpHum then restoreJump() end
+            return
+        end
+        if HellActive or CurMap == "hell" then
+            stuckPos = nil
+            if walkHum then restoreWalk() end
+            if jumpHum then restoreJump() end
+            return
+        end
+        -- standing next to a bell / butterfly / Santa: pause walking, go home afterwards
+        if now < ApproachHold then
+            wasHold = true
+            stuckPos = nil
+            WalkStartPos, safePos, airSince = nil, nil, nil
+            if walkHum then restoreWalk() end
+            if jumpHum then restoreJump() end
+            return
+        end
+        if wasHold then
+            wasHold = false
+            homePending = true
+            settleUntil = now + 1
+        end
+        if now < settleUntil then
+            stuckPos = nil
+            hum:Move(Vector3.zero, false)
+            return
+        end
+        local grounded = hum.FloorMaterial ~= Enum.Material.Air
+        -- home handling (learn the first grounded point if there is none)
+        local home = getHome(CurMap)
+        if not home and grounded then
+            home = pos
+            setHome(pos)
+        end
+        local useHome = (State.ReturnHome and home) or nil
+        if homePending then
+            homePending = false
+            if useHome and flatDist(pos, useHome) > 8 then
+                teleportTo(hrp, useHome)
+                WalkStartPos, safePos, airSince = nil, nil, nil
+                settleUntil = now + 1
+                return
+            end
+        end
+        -- drift guard: the game moved us far away from home at some random moment
+        if useHome and grounded and flatDist(pos, useHome) > math.max(Preferences.WalkRadius * 3 + 10, 45) then
+            teleportTo(hrp, useHome)
+            WalkStartPos, safePos, airSince = nil, nil, nil
+            settleUntil = now + 1
+            return
+        end
+        -- fall guard
+        if grounded then
+            airSince = nil
+            if now - safeT > 0.5 then
+                safeT = now
+                safePos = pos
+            end
+        else
+            airSince = airSince or now
+        end
+        if safePos and (pos.Y < safePos.Y - 25 or (airSince and now - airSince > 4)) then
+            teleportTo(hrp, safePos)
+            airSince = nil
+            settleUntil = now + 0.4
+            return
+        end
+        -- walk / jump phases
+        local doWalk, doJump = State.AutoWalk, State.AutoJump
+        if doWalk and doJump and State.Phases then
+            local len = (Move.phase == "walk") and Preferences.WalkPhaseSec or Preferences.JumpPhaseSec
+            if now - Move.phaseT >= len then
+                Move.phaseT = now
+                Move.phase = (Move.phase == "walk") and "jump" or "walk"
+            end
+            doWalk = (Move.phase == "walk")
+            doJump = not doWalk
+        end
+        -- WALK
+        if doWalk then
+            if not WalkStartPos then WalkStartPos = useHome or pos end
+            local radius = math.max(2, Preferences.WalkRadius)
+            if not useHome and flatDist(pos, WalkStartPos) > radius * 3 + 10 then WalkStartPos = pos end
+            if State.PhysWalk then
+                if walkHum ~= hum then
+                    restoreWalk()
+                    walkHum = hum
+                    origWalkSpeed = hum.WalkSpeed
+                end
+                hum.WalkSpeed = Preferences.WalkSpeed
+                -- stuck detection: if we barely moved in 1 s, reverse direction
+                if not stuckPos then
+                    stuckPos, stuckT = pos, now
+                elseif now - stuckT >= 1 then
+                    if flatDist(pos, stuckPos) < 2 then dirSign = -dirSign end
+                    stuckPos, stuckT = pos, now
+                end
+                local rx, rz = pos.X - WalkStartPos.X, pos.Z - WalkStartPos.Z
+                local ang = math.atan2(rz, rx)
+                local lead = 0.6 * dirSign
+                local tx = WalkStartPos.X + math.cos(ang + lead) * radius
+                local tz = WalkStartPos.Z + math.sin(ang + lead) * radius
+                local dir = Vector3.new(tx - pos.X, 0, tz - pos.Z)
+                if dir.Magnitude < 0.01 then
+                    dir = Vector3.new(1, 0, 0)
+                else
+                    dir = dir.Unit
+                end
+                hum:Move(dir, false)
+            else
+                -- legacy teleport walking
+                stuckPos = nil
+                if walkHum then restoreWalk() end
+                WalkAngle = (WalkAngle + (Preferences.WalkSpeed * dt) / radius) % (math.pi * 2)
+                local targetPos = Vector3.new(
+                    WalkStartPos.X + math.cos(WalkAngle) * radius,
+                    pos.Y,
+                    WalkStartPos.Z + math.sin(WalkAngle) * radius)
+                local lookDir = Vector3.new(-math.sin(WalkAngle), 0, math.cos(WalkAngle))
+                hrp.CFrame = CFrame.new(targetPos, targetPos + lookDir)
+                hum:Move(Vector3.new(1, 0, 0), true)
+            end
+        else
+            stuckPos = nil
+            if State.AutoWalk then
+                hum:Move(Vector3.zero, false)
+            end
+            if walkHum then restoreWalk() end
+        end
+        -- JUMP (natural jumps: game's own jump power, only after a real landing)
+        if doJump then
+            applyJumpPower(hum)
+            local gap = math.max(Preferences.JumpDelayMs / 1000, 0.25)
+            if grounded and now - lastJumpAt >= gap then
+                local st = hum:GetState()
+                if st ~= Enum.HumanoidStateType.Jumping and st ~= Enum.HumanoidStateType.Freefall then
+                    lastJumpAt = now
+                    doJumpNow(hum)
+                end
+            end
+        elseif jumpHum then
+            restoreJump()
+        end
+    end
+    pcall(function() RunService:UnbindFromRenderStep(MOVE_BIND) end)
+    local okBind, errBind = pcall(function()
+        RunService:BindToRenderStep(MOVE_BIND, Enum.RenderPriority.Last.Value, moveStep)
+    end)
+    if not okBind then
+        warn("[AutoFarm] BindToRenderStep failed, using Heartbeat: " .. tostring(errBind))
+        track(RunService.Heartbeat:Connect(moveStep))
+    end
+    -- jump check: compares our jumps with the server-side Pins counter, switches the method,
+    -- and slows the jumps down if no method is counted
+    track(task.spawn(function()
+        local N = #JUMP_MODES
+        while not Destroyed do
+            task.wait(5)
+            if State.AutoJump and State.JumpAuto then
+                local okp, pin = pcall(readJumpPin)
+                if not okp then pin = nil end
+                JumpChk.pin = pin
+                if pin then
+                    if os.clock() - JumpChk.t0 > 2400 then
+                        JumpChk.ratio = {}
+                        JumpChk.t0 = os.clock()
+                    end
+                    if not JumpChk.base then
+                        JumpChk.base, JumpChk.j0 = pin, Move.jumps
+                    else
+                        local dj = Move.jumps - JumpChk.j0
+                        if dj >= 600 then
+                            local dp = pin - JumpChk.base
+                            local ratio = dp / dj
+                            local mode = Preferences.JumpMode
+                            JumpChk.ratio[mode] = ratio
+                            JumpChk.note = string.format("%s: script +%d / server +%d (%.0f%%)",
+                                JUMP_MODES[mode] or "?", dj, dp, ratio * 100)
+                            print("[jump check] " .. JumpChk.note)
+                            JumpChk.base, JumpChk.j0 = pin, Move.jumps
+                            if ratio < 0.4 then
+                                local nextMode = nil
+                                for i = 1, N do
+                                    local m = (mode - 1 + i) % N + 1
+                                    if JumpChk.ratio[m] == nil then
+                                        nextMode = m
+                                        break
+                                    end
+                                end
+                                if nextMode then
+                                    Preferences.JumpMode = nextMode
+                                    saveConfig()
+                                    print("[jump check] switching jump method to " .. JUMP_MODES[nextMode])
+                                elseif Preferences.JumpDelayMs < 1000 then
+                                    Preferences.JumpDelayMs = math.min(1000, math.max(Preferences.JumpDelayMs, 250) + 250)
+                                    Preferences.JumpMode = 1
+                                    JumpChk.ratio = {}
+                                    saveConfig()
+                                    print("[jump check] all methods failed, jump gap -> " .. Preferences.JumpDelayMs .. " ms")
+                                end
+                            end
+                        end
+                    end
+                else
+                    JumpChk.base = nil
+                    if not JumpChk.note:find("ambiguous", 1, true) then
+                        JumpChk.note = "Pins label not found (open the Pins panel)"
+                    end
+                end
+            else
+                JumpChk.base = nil
+            end
+        end
+    end))
+    -- ---------- probe: find out how the game counts jumps ----------
+    local ProbeQueue, ProbeOn, ProbeHooked = {}, false, false
+    local function connInfo(name, signal)
+        if not getconnections then
+            print("[probe] getconnections is not available")
+            return
+        end
+        local ok, conns = pcall(getconnections, signal)
+        if not ok or type(conns) ~= "table" then
+            print("[probe] " .. name .. ": getconnections failed")
+            return
+        end
+        print(("[probe] %s: %d connections"):format(name, #conns))
+        for i, c in ipairs(conns) do
+            if i > 15 then break end
+            local src = "?"
+            local okf, f = pcall(function() return c.Function end)
+            if okf and type(f) == "function" and debug and debug.info then
+                local ok2, s = pcall(debug.info, f, "s")
+                if ok2 then src = tostring(s) end
+            end
+            local en = "?"
+            pcall(function() en = tostring(c.Enabled) end)
+            print(("[probe]   #%d enabled=%s source=%s"):format(i, en, src))
+        end
+    end
+    function Move.probe()
+        if Move.probing then
+            print("[probe] already running")
+            return
+        end
+        Move.probing = true
+        print("[probe] ===== start: Auto-jump should be OFF, jump by hand for 12 seconds =====")
+        local pin0 = nil
+        pcall(function() pin0 = readJumpPin() end)
+        print("[probe] pin label: " .. (Pin.label and Pin.label:GetFullName() or "NOT FOUND")
+            .. " | value " .. tostring(pin0))
+        local hum = getAlive()
+        pcall(function()
+            if hum then
+                connInfo("Humanoid.StateChanged", hum.StateChanged)
+                connInfo("Humanoid.Jumping", hum.Jumping)
+            end
+            connInfo("UserInputService.JumpRequest", UserInputService.JumpRequest)
+        end)
+        if hum then
+            print(("[probe] humanoid: JumpPower=%s JumpHeight=%s UseJumpPower=%s"):format(
+                tostring(hum.JumpPower), tostring(hum.JumpHeight), tostring(hum.UseJumpPower)))
+        end
+        pcall(function()
+            local src = ReplicatedStorage:FindFirstChild("Source")
+            local n = 0
+            if src then
+                for _, d in ipairs(src:GetDescendants()) do
+                    if d:IsA("ModuleScript") then
+                        local nm = d.Name:lower()
+                        if nm:find("jump", 1, true) or nm:find("milestone", 1, true) or nm:find("movement", 1, true) then
+                            n += 1
+                            if n <= 40 then print("[probe] module " .. d:GetFullName()) end
+                        end
+                    end
+                end
+            end
+        end)
+        -- hook FireServer / InvokeServer (installed once, does nothing when the probe is off)
+        if not ProbeHooked then
+            if hookmetamethod and newcclosure and getnamecallmethod then
+                local old
+                local okh, errh = pcall(function()
+                    old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+                        local m = getnamecallmethod()
+                        if ProbeOn and (m == "FireServer" or m == "InvokeServer") and typeof(self) == "Instance" then
+                            ProbeQueue[#ProbeQueue + 1] = { self, m, table.pack(...) }
+                        end
+                        return old(self, ...)
+                    end))
+                end)
+                if okh then
+                    ProbeHooked = true
+                else
+                    print("[probe] hookmetamethod failed: " .. tostring(errh))
+                end
+            else
+                print("[probe] hookmetamethod / newcclosure not available: outgoing calls cannot be logged")
+            end
+        end
+        -- incoming events (server could report the counter to the client)
+        local incoming, inConns = {}, {}
+        pcall(function()
+            for _, d in ipairs(RemotesFolder:GetDescendants()) do
+                if d:IsA("RemoteEvent") then
+                    local path = d:GetFullName():gsub("^.*_remotes%.", "")
+                    inConns[#inConns + 1] = d.OnClientEvent:Connect(function(...)
+                        local rec = incoming[path]
+                        if not rec then
+                            rec = { n = 0, samples = {} }
+                            incoming[path] = rec
+                        end
+                        rec.n += 1
+                        if #rec.samples < 3 then
+                            local okf, s = pcall(fmtArgs, ...)
+                            rec.samples[#rec.samples + 1] = okf and s or "?"
+                        end
+                    end)
+                end
+            end
+        end)
+        ProbeQueue = {}
+        ProbeOn = true
+        task.wait(12)
+        ProbeOn = false
+        for _, c in ipairs(inConns) do pcall(function() c:Disconnect() end) end
+        local counts, samples, order = {}, 0, {}
+        for _, rec in ipairs(ProbeQueue) do
+            local inst, method, args = rec[1], rec[2], rec[3]
+            local path = "?"
+            pcall(function() path = inst:GetFullName() end)
+            local key = method .. " " .. path:gsub("^.*_remotes%.", "")
+            if not counts[key] then
+                counts[key] = 0
+                order[#order + 1] = key
+            end
+            counts[key] += 1
+            if samples < 40 then
+                samples += 1
+                local okf, s = pcall(function() return fmtArgs(table.unpack(args, 1, args.n)) end)
+                print(("[probe] OUT %s (%s)"):format(key, okf and s or "?"))
+            end
+        end
+        for _, key in ipairs(order) do
+            print(("[probe] OUT total %s = %d"):format(key, counts[key]))
+        end
+        if #order == 0 then
+            print("[probe] no FireServer/InvokeServer at all -> the server counts jumps from the Humanoid state itself")
+        end
+        local anyIn = false
+        for path, rec in pairs(incoming) do
+            anyIn = true
+            print(("[probe] IN  %s x%d | %s"):format(path, rec.n, table.concat(rec.samples, " || ")))
+        end
+        if not anyIn then print("[probe] no incoming remote events during the probe") end
+        local pin1 = nil
+        pcall(function() pin1 = readJumpPin() end)
+        print(("[probe] pin before %s -> after %s | script saw %d Jumping states, jr %d"):format(
+            tostring(pin0), tostring(pin1), Move.jumps, Move.jr))
+        print("[probe] ===== end =====")
+        Move.probing = false
+    end
+    Move.clearHome = function() homePending = false end
+end
+-- ==========================================
+-- MILESTONE BOOST (own scope)
+-- ==========================================
+do
+    local RateFeatures = { "QDuck", "QBell", "QWildlife", "QPenguin", "QUnknown" }
+    local QuestNet
+    do
+        local ok, mod = pcall(function()
+            return require(waitPath(ReplicatedStorage, {
+                "Source", "client", "handlers", "questClient", "questNetworkerClient"
+            }, 5))
+        end)
+        if ok and type(mod) == "table" then
+            QuestNet = mod
+        else
+            warn("[AutoFarm] questNetworkerClient not found, Milestone Boost disabled: " .. tostring(mod))
+        end
+    end
+    local function posOf(inst)
+        if inst:IsA("Model") then return inst:GetPivot().Position end
+        return inst.Position
+    end
+    local Bucket = {}
+    for _, key in ipairs(RateFeatures) do
+        Bucket[key] = { budget = 0, nextTry = 0, sent = 0, rate = 0, rateSent = 0, rateT = os.clock(), status = "off" }
+    end
+    -- ---------- game interactables (the game's own click handlers) ----------
+    local MapNet, mapNetT = nil, -100
+    local function ensureMapNet()
+        if MapNet then return MapNet end
+        local now = os.clock()
+        if now - mapNetT < 10 then return nil end
+        mapNetT = now
+        local src = ReplicatedStorage:FindFirstChild("Source")
+        if not src then return nil end
+        for _, d in ipairs(src:GetDescendants()) do
+            if d.Name == "mapSanctuaryClient" and d.Parent and d.Parent:IsA("ModuleScript") then
+                local ok, mod = pcall(require, d.Parent)
+                if ok and type(mod) == "table" and type(mod.getInteractables) == "function" then
+                    MapNet = mod
+                    return MapNet
+                end
+            end
+        end
+        return nil
+    end
+    local KIND_ORDER = { "Penguin", "Bell", "Fish", "Fly" }
+    local KIND_WORDS = { Bell = "bell", Fish = "fish", Fly = "butterfl", Penguin = "pengu" }
+    local KIND_VERBS = {
+        Penguin = { "push", "shove", "nudge" },
+        Bell = { "ring" },
+        Fish = { "scare", "spook" },
+        Fly = { "knock", "swat", "shoo" },
+    }
+    local BLOCK_WORDS = {
+        "buy", "purchase", "shop", "robux", "gift", "product", "pass", "premium",
+        "portal", "teleport", "enter", "exit", "leave", "summon", "biome", "crate", "unlock",
+    }
+    local IGNORE_WORDS = { "quack" }
+    local function hasWord(s, list)
+        for _, w in ipairs(list) do
+            if s:find(w, 1, true) then return true end
+        end
+        return false
+    end
+    -- returns "Penguin" / "Bell" / "Fish" / "Fly" / "Unknown" / false (ignored or blocked)
+    local KindCache = setmetatable({}, { __mode = "k" })
+    local function kindOf(it)
+        local cached = KindCache[it]
+        if cached ~= nil then return cached end
+        local result = false
+        local ok, verb, path = pcall(function()
+            return tostring(it.verb):lower(), it.anchor:GetFullName():lower()
+        end)
+        if ok and not hasWord(verb, IGNORE_WORDS) and not hasWord(verb, BLOCK_WORDS) then
+            local text = verb .. " " .. path
+            result = "Unknown"
+            for _, name in ipairs(KIND_ORDER) do
+                local hit = hasWord(verb, KIND_VERBS[name])
+                if not hit then
+                    if name == "Bell" then
+                        -- whole word only (no doorbell / bluebell)
+                        hit = text:find("%f[%a]bell%f[%A]") ~= nil
+                    else
+                        hit = text:find(KIND_WORDS[name], 1, true) ~= nil
+                    end
+                end
+                if hit then
+                    result = name
+                    break
+                end
+            end
+        end
+        KindCache[it] = result
+        return result
+    end
+    local Interact = { t = -100, lists = {} }
+    local function interactList(kind)
+        if not ensureMapNet() then return {} end
+        local now = os.clock()
+        if now - Interact.t > 1.5 then
+            Interact.t = now
+            local lists = {}
+            local ok, all = pcall(MapNet.getInteractables)
+            if ok and type(all) == "table" then
+                for _, it in ipairs(all) do
+                    local k = kindOf(it)
+                    if k and it.anchor and it.anchor.Parent and type(it.poke) == "function" then
+                        lists[k] = lists[k] or {}
+                        table.insert(lists[k], it)
+                    end
+                end
+            end
+            Interact.lists = lists
+        end
+        return Interact.lists[kind] or {}
+    end
+    -- cooldown per target, keyed by the anchor instance (survives list rebuilds)
+    local PokeAt = setmetatable({}, { __mode = "k" })
+    local function isReady(it)
+        local last = PokeAt[it.anchor]
+        if not last then return true end
+        local kind, gap = kindOf(it), 0.05
+        if kind == "Bell" then
+            gap = Preferences.BellGapMs / 1000
+        elseif kind == "Fly" then
+            gap = Preferences.FlyGapMs / 1000
+        elseif kind == "Fish" then
+            gap = Preferences.FishGapMs / 1000
+        end
+        return os.clock() - last >= gap
+    end
+    local function pokeOne(it)
+        if not isReady(it) then return false end
+        PokeAt[it.anchor] = os.clock()
+        return (pcall(it.poke))
+    end
+    -- counters / cursors of the quest steps
+    local Idx = { duck = 0, bell = 0, bellT = 0, wild = 0, pengAcc = 0, peng = 0, unk = 0, standReady = 0 }
+    -- stand next to a target; true = we are in place long enough for the server to see it
+    -- teleports ONLY to bells (Heaven) and butterflies (Golden), never to anything else
+    local function standAt(it, maxDist, force)
+        if Auto.busy then return false end -- we are at Santa right now
+        local kind = kindOf(it)
+        if kind ~= "Bell" and kind ~= "Fly" then return true end
+        if not (biomeOk(kind) or force) then return false end -- wrong biome: never teleport
+        if not (State.BellTP or force) then return true end
+        local _, hrp = getAlive()
+        if not hrp then return false end
+        local ok, p = pcall(posOf, it.anchor)
+        if not ok then return false end
+        local now = os.clock()
+        ApproachHold = now + 2.5
+        if (hrp.Position - p).Magnitude > maxDist then
+            hrp.CFrame = CFrame.new(p + Vector3.new(0, 3, 0))
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            Idx.standReady = now + Preferences.SettleMs / 1000
+            return Preferences.SettleMs == 0
+        end
+        return now >= Idx.standReady
+    end
+    -- ---------- ducks ----------
+    local DuckCache = { t = -100, parts = {} }
+    local function findDuckFolder()
+        local node = workspace:FindFirstChild("Map")
+        for _, name in ipairs({ "Default", "Countryside", "Millpond", "Ducks" }) do
+            node = node and node:FindFirstChild(name)
+        end
+        return node
+    end
+    local function getDuckParts()
+        local now = os.clock()
+        if now - DuckCache.t > 3 then
+            DuckCache.t = now
+            local folder = findDuckFolder()
+            local quack, all = {}, {}
+            if folder then
+                for _, d in ipairs(folder:GetDescendants()) do
+                    if d:IsA("BasePart") then
+                        all[#all + 1] = d
+                        if d:FindFirstChild("Quack") then quack[#quack + 1] = d end
+                    end
+                end
+            end
+            DuckCache.parts = #quack > 0 and quack or all
+        end
+        return DuckCache.parts
+    end
+    -- ---------- world watcher (fallback for bell / fish / butterflies) ----------
+    local World = { watching = false, t = -100, bells = {}, fish = {}, flies = {}, bellList = {}, fishList = {}, flyList = {} }
+    local function classifyWorld(d)
+        local nm = d.Name
+        if nm == "Bell" then
+            World.bells[d] = true
+        elseif nm == "Fish" then
+            World.fish[d] = true
+        elseif nm == "Body" then
+            local p = d.Parent
+            if p and p.Name == "Butterfly" then World.flies[d] = true end
+        end
+    end
+    local function ensureWorldWatch()
+        if World.watching then return end
+        World.watching = true
+        track(workspace.DescendantAdded:Connect(function(d)
+            if not Destroyed then classifyWorld(d) end
+        end))
+        track(task.spawn(function()
+            local n = 0
+            for _, d in ipairs(workspace:GetDescendants()) do
+                if Destroyed then return end
+                classifyWorld(d)
+                n += 1
+                if n % 3000 == 0 then task.wait() end
+            end
+        end))
+    end
+    local function rebuildList(set, valid)
+        local list = {}
+        for inst in pairs(set) do
+            if inst.Parent then
+                if valid(inst) then list[#list + 1] = inst end
+            else
+                set[inst] = nil
+            end
+        end
+        return list
+    end
+    local function refreshWorldLists()
+        local now = os.clock()
+        if now - World.t < 2 then return end
+        World.t = now
+        World.bellList = rebuildList(World.bells, function(i)
+            return (i:IsA("Model") or i:IsA("BasePart")) and i:FindFirstChild("Bronze") ~= nil
+        end)
+        World.fishList = rebuildList(World.fish, function(i)
+            return (i:IsA("Model") or i:IsA("BasePart")) and i:FindFirstAncestor("Sanctuary") ~= nil
+        end)
+        World.flyList = rebuildList(World.flies, function(i) return i:IsA("BasePart") end)
+    end
+    -- ---------- learned remote args (wrap the game's own calls) ----------
+    local WRAP = { Penguin = "dropPenguin", Bell = "ringBell", Fish = "scareFish", Fly = "knockButterfly" }
+    local Learned = { Penguin = {}, Bell = {}, Fish = {}, Fly = {} }
+    local NetCalls = { Penguin = 0, Bell = 0, Fish = 0, Fly = 0 }   -- calls made by the game itself
+    local NetLogged = { Penguin = 0, Bell = 0, Fish = 0, Fly = 0 }
+    local Orig, Wrappers = {}, {}
+    do
+        local spawnA = Vector3.new(27.186569, 52.961548, 28.455332)
+        local spawnB = Vector3.new(30.186569, 52.961548, 22.455332)
+        local seeds = {
+            { spawnA, Vector3.new(75.274033, 52.681721, 41.880493), Vector3.new(75.447166, 52.681721, 41.932434) },
+            { spawnB, Vector3.new(65.879547, 36.312351, -12.340792), Vector3.new(65.997726, 36.312351, -12.449255) },
+            { spawnA, Vector3.new(75.275101, 52.681721, 14.431600), Vector3.new(75.646317, 52.681721, 14.331060) },
+            { spawnB, Vector3.new(70.434769, 36.312351, 7.705998), Vector3.new(70.704536, 36.312351, 7.606237) },
+            { spawnA, Vector3.new(75.119225, 52.681721, 46.921547), Vector3.new(75.337051, 52.681721, 47.000412) },
+        }
+        for _, s in ipairs(seeds) do
+            table.insert(Learned.Penguin, { n = 3, seed = true, s[1], s[2], s[3] })
+        end
+    end
+    local function learn(kind, ...)
+        local n = select("#", ...)
+        if n == 0 then return end
+        local s = { n = n, ... }
+        for i = 1, n do
+            local t = typeof(s[i])
+            if t ~= "Vector3" and t ~= "number" and t ~= "string" and t ~= "boolean" then return end
+        end
+        local pool = Learned[kind]
+        for i, x in ipairs(pool) do
+            if x.seed then
+                table.remove(pool, i)
+                break
+            end
+        end
+        if #pool >= 12 then
+            pool[math.random(#pool)] = s
+        else
+            pool[#pool + 1] = s
+        end
+        rememberBiome(kind)
+    end
+    if QuestNet then
+        for kind, fnName in pairs(WRAP) do
+            local orig = QuestNet[fnName]
+            if type(orig) == "function" then
+                Orig[kind] = orig
+                local wrapper = function(...)
+                    if not Destroyed then
+                        NetCalls[kind] += 1
+                        if State.DebugLog or NetLogged[kind] < 5 then
+                            NetLogged[kind] += 1
+                            print(("[net] %s(%s)"):format(WRAP[kind], fmtArgs(...)))
+                        end
+                        pcall(learn, kind, ...)
+                    end
+                    return orig(...)
+                end
+                if pcall(function() QuestNet[fnName] = wrapper end) then
+                    Wrappers[kind] = wrapper
+                end
+            end
+        end
+    end
+    local function replay(kind, n)
+        local fn, pool = Orig[kind], Learned[kind]
+        if not fn or #pool == 0 then return 0 end
+        local sent = 0
+        for _ = 1, n do
+            local s = pool[math.random(#pool)]
+            -- only penguins get a random offset, other targets need exact positions
+            local amt = (kind == "Penguin") and 0.6 or 0
+            local off = Vector3.new((math.random() * 2 - 1) * amt, 0, (math.random() * 2 - 1) * amt)
+            local args = {}
+            for i = 1, s.n do
+                local v = s[i]
+                if typeof(v) == "Vector3" and kind == "Penguin" and i >= 2 then
+                    v = v + off
+                end
+                args[i] = v
+            end
+            if pcall(fn, table.unpack(args, 1, s.n)) then sent += 1 end
+        end
+        return sent
+    end
+    local function callKind(kind, vec)
+        local fn = Orig[kind] or (QuestNet and QuestNet[WRAP[kind]])
+        if fn then pcall(fn, vec) end
+    end
+    -- ---------- quest steps ----------
+    local QuestSteps = {}
+    QuestSteps.QDuck = function(n)
+        local parts = getDuckParts()
+        if #parts == 0 then return "ducks not loaded (go to Overworld pond)" end
+        local sent = 0
+        for _ = 1, n do
+            Idx.duck = Idx.duck % #parts + 1
+            local p = parts[Idx.duck]
+            if p and p.Parent then
+                QuestNet.clickDuck(p.Position)
+                sent += 1
+            end
+        end
+        if sent == 0 then
+            DuckCache.t = -100
+            return "ducks not loaded (go to Overworld pond)"
+        end
+        return nil, sent
+    end
+    QuestSteps.QBell = function(n)
+        if not biomeOk("Bell") then return "waiting for Heaven (map " .. CurMap .. ")" end
+        local list = interactList("Bell")
+        if #list > 0 then
+            local sent = 0
+            if State.BellTP then
+                -- stay next to one bell, switch to the other every FocusSec seconds
+                local now = os.clock()
+                if now - Idx.bellT > Preferences.FocusSec then
+                    Idx.bellT = now
+                    Idx.bell += 1
+                end
+                local it = list[(Idx.bell % #list) + 1]
+                if standAt(it, 14) and pokeOne(it) then sent = 1 end
+            else
+                for _ = 1, n do
+                    Idx.bell = Idx.bell % #list + 1
+                    if pokeOne(list[Idx.bell]) then sent += 1 end
+                end
+            end
+            return nil, sent
+        end
+        ensureWorldWatch()
+        refreshWorldLists()
+        local blist = World.bellList
+        if #blist > 0 then
+            local sent = 0
+            for _ = 1, n do
+                Idx.bell = Idx.bell % #blist + 1
+                local b = blist[Idx.bell]
+                if b and b.Parent then
+                    callKind("Bell", posOf(b))
+                    sent += 1
+                end
+            end
+            return nil, sent
+        end
+        if #Learned.Bell > 0 and Orig.Bell then
+            return nil, replay("Bell", n)
+        end
+        return "bells not found (map " .. CurMap .. ")"
+    end
+    QuestSteps.QWildlife = function(n)
+        local okFish, okFly = biomeOk("Fish"), biomeOk("Fly")
+        if not (okFish or okFly) then
+            return "waiting for Heaven / Golden (map " .. CurMap .. ")"
+        end
+        local fishItems = okFish and interactList("Fish") or {}
+        local flyItems = okFly and interactList("Fly") or {}
+        if #fishItems > 0 or #flyItems > 0 then
+            local sent = 0
+            if #fishItems > 0 then
+                for _ = 1, n do
+                    Idx.wild = Idx.wild % #fishItems + 1
+                    if pokeOne(fishItems[Idx.wild]) then sent += 1 end
+                end
+            end
+            if #flyItems > 0 then
+                -- one knock at a time: the ready butterfly that was knocked the longest ago
+                local best, bestT = nil, math.huge
+                for _, it in ipairs(flyItems) do
+                    local t = PokeAt[it.anchor] or -1
+                    if it.anchor.Parent and isReady(it) and t < bestT then
+                        best, bestT = it, t
+                    end
+                end
+                if best and standAt(best, 15) and pokeOne(best) then sent += 1 end
+            end
+            return nil, sent
+        end
+        ensureWorldWatch()
+        refreshWorldLists()
+        local fish = okFish and World.fishList or {}
+        local flies = okFly and World.flyList or {}
+        if #fish > 0 or #flies > 0 then
+            local sent = 0
+            for _ = 1, n do
+                Idx.wild += 1
+                local useFish = (Idx.wild % 2 == 0 and #fish > 0) or #flies == 0
+                if useFish then
+                    local f = fish[Idx.wild % #fish + 1]
+                    if f and f.Parent then
+                        callKind("Fish", posOf(f))
+                        sent += 1
+                    end
+                else
+                    local b = flies[Idx.wild % #flies + 1]
+                    if b and b.Parent then
+                        callKind("Fly", b.Position)
+                        sent += 1
+                    end
+                end
+            end
+            if sent > 0 then return nil, sent end
+        end
+        local sent = 0
+        for _ = 1, n do
+            Idx.wild += 1
+            local kind = (Idx.wild % 2 == 0) and "Fish" or "Fly"
+            if biomeOk(kind) and #Learned[kind] > 0 and Orig[kind] then
+                sent += replay(kind, 1)
+            end
+        end
+        if sent == 0 then return "no fish / butterflies (map " .. CurMap .. ")" end
+        return nil, sent
+    end
+    -- penguins: only dropPenguin replays (no poke of interactables, no teleport)
+    QuestSteps.QPenguin = function(n)
+        if not Orig.Penguin then return "dropPenguin not available" end
+        if not (biomeOk("Penguin") or #interactList("Penguin") > 0) then
+            return "waiting for Arctic (map " .. CurMap .. ")"
+        end
+        return nil, replay("Penguin", n)
+    end
+    QuestSteps.QUnknown = function(n)
+        if not isSpecialMap() then return "idle (only in special maps)" end
+        local list = interactList("Unknown")
+        if #list == 0 then return "no unclassified items" end
+        local sent = 0
+        for _ = 1, n do
+            Idx.unk = Idx.unk % #list + 1
+            if pokeOne(list[Idx.unk]) then sent += 1 end
+        end
+        return nil, sent
+    end
+    local function rateOf(key)
+        if key == "QPenguin" then return Preferences.PenguinRps end
+        if key == "QBell" then return Preferences.BellRate end
+        if key == "QWildlife" then return Preferences.WildRate end
+        if key == "QUnknown" then return Preferences.UnknownRate end
+        return Preferences.QuestRate
+    end
+    -- rate limited loop (one token bucket per feature, all features share TotalRps)
+    track(task.spawn(function()
+        local last = os.clock()
+        while not Destroyed do
+            local now = os.clock()
+            local dt = math.min(now - last, 0.25)
+            last = now
+            -- global cap: scale all active rates down if their sum is too high
+            local demand = 0
+            for _, key in ipairs(RateFeatures) do
+                local st = Bucket[key].status
+                if State[key] and (st == "running" or st == "off") then demand += rateOf(key) end
+            end
+            local scale = 1
+            if demand > Preferences.TotalRps then scale = Preferences.TotalRps / demand end
+            for _, key in ipairs(RateFeatures) do
+                local b = Bucket[key]
+                if State[key] and QuestNet then
+                    if now >= b.nextTry then
+                        local rate = rateOf(key) * scale
+                        b.budget = math.min(b.budget + rate * dt, math.max(5, rate * 0.25))
+                        local n = math.floor(b.budget)
+                        if n >= 1 then
+                            b.budget -= n
+                            local ok, msg, cnt = pcall(QuestSteps[key], n)
+                            if not ok then
+                                b.status = "error: " .. tostring(msg):sub(1, 40)
+                                b.nextTry = now + 2
+                                b.budget = 0
+                            elseif msg then
+                                b.status = msg
+                                b.nextTry = now + 1
+                                b.budget = 0
+                            else
+                                b.sent += cnt or 0
+                                b.status = "running"
+                            end
+                        end
+                    end
+                    if now - b.rateT >= 1 then
+                        b.rate = (b.sent - b.rateSent) / (now - b.rateT)
+                        b.rateSent = b.sent
+                        b.rateT = now
+                    end
+                else
+                    b.budget = 0
+                    b.status = "off"
+                    b.rate = 0
+                    b.rateSent = b.sent
+                    b.rateT = now
+                end
+            end
+            task.wait()
+        end
+    end))
+    -- ---------- hell deaths (fall into the void, the game sends voidRescue itself) ----------
+    local HELL_DROP = 150
+    local HellStat = { cycles = 0, status = "off" }
+    track(task.spawn(function()
+        while not Destroyed do
+            if State.QHell then
+                if QSCurrentMap() ~= "hell" then
+                    HellActive = false
+                    HellStat.status = "waiting for Hell biome"
+                    task.wait(1)
+                else
+                    HellActive = true
+                    local hum, hrp = getAlive()
+                    if hum and hum.FloorMaterial ~= Enum.Material.Air then
+                        local startY = hrp.Position.Y
+                        hrp.CFrame = hrp.CFrame - Vector3.new(0, HELL_DROP, 0)
+                        local t, ok = 0, false
+                        while not Destroyed and State.QHell and t < 6 do
+                            task.wait(0.05)
+                            t += 0.05
+                            local h2, r2 = getAlive()
+                            if h2 and r2.Position.Y > startY - 20 then
+                                ok = true
+                                break
+                            end
+                            if QSCurrentMap() ~= "hell" then break end
+                        end
+                        if ok then
+                            HellStat.cycles += 1
+                            HellStat.status = "running"
+                        else
+                            HellStat.status = "no rescue, retrying"
+                            task.wait(1)
+                        end
+                    else
+                        task.wait(0.1)
+                    end
+                end
+            else
+                HellActive = false
+                HellStat.status = "off"
+                task.wait(0.5)
+            end
+        end
+        HellActive = false
+    end))
+    -- ---------- glitch windows ----------
+    local GlitchStat = { clicks = 0, remote = 0, visible = 0, status = "off" }
+    local CAN_GUI_CLICK = (firesignal ~= nil) or (getconnections ~= nil)
+    local ClickDebounce = setmetatable({}, { __mode = "k" })
+    local function pressButton(btn)
+        local fired = false
+        if firesignal then
+            fired = pcall(firesignal, btn.Activated)
+        end
+        if not fired and getconnections then
+            local okc, conns = pcall(getconnections, btn.Activated)
+            if okc and type(conns) == "table" then
+                for _, c in ipairs(conns) do
+                    pcall(function() c:Fire() end)
+                    fired = true
+                end
+            end
+        end
+        return fired
+    end
+    local function glitchGuiStep()
+        local visible = 0
+        if not PlayerGui then return 0 end
+        local now = os.clock()
+        for _, gui in ipairs(PlayerGui:GetChildren()) do
+            if gui.Name == "GlitchWindow" and gui:IsA("LayerCollector") and gui.Enabled then
+                local btn = gui:FindFirstChild("Dismiss", true)
+                if btn and btn:IsA("GuiButton") then
+                    visible += 1
+                    local lastClick = ClickDebounce[btn]
+                    if not lastClick or now - lastClick > 0.3 then
+                        ClickDebounce[btn] = now
+                        if pressButton(btn) then GlitchStat.clicks += 1 end
+                    end
+                end
+            end
+        end
+        return visible
+    end
+    local GlitchRemote = { scanT = -100, windows = {}, cooldown = {} }
+    local function glitchRemoteStep()
+        if not QuestNet then return end
+        local now = os.clock()
+        if now - GlitchRemote.scanT > 10 then
+            GlitchRemote.scanT = now
+            GlitchRemote.windows = {}
+            local fractures = workspace:FindFirstChild("Fractures", true)
+            local errors = fractures and fractures:FindFirstChild("Errors")
+            if errors then GlitchRemote.windows = errors:GetChildren() end
+        end
+        for _, w in ipairs(GlitchRemote.windows) do
+            if w.Parent then
+                local idx = w:GetAttribute("Index")
+                local panel = w:FindFirstChild("Panel")
+                if idx ~= nil and panel and panel:IsA("BasePart") and panel.CanQuery then
+                    local cd = GlitchRemote.cooldown[idx]
+                    if not cd or now >= cd then
+                        GlitchRemote.cooldown[idx] = now + 9.5
+                        QuestNet.closeError(idx, 0)
+                        GlitchStat.remote += 1
+                    end
+                end
+            end
+        end
+    end
+    track(task.spawn(function()
+        while not Destroyed do
+            if State.QGlitch then
+                if CAN_GUI_CLICK then
+                    local vis = glitchGuiStep()
+                    GlitchStat.visible = vis
+                    GlitchStat.status = vis > 0 and "closing windows" or "waiting for windows (need Glitch)"
+                elseif QuestNet then
+                    pcall(glitchRemoteStep)
+                    GlitchStat.status = "remote fallback"
+                else
+                    GlitchStat.status = "unavailable"
+                end
+                task.wait(0.1)
+            else
+                GlitchStat.status = "off"
+                GlitchStat.visible = 0
+                task.wait(0.5)
+            end
+        end
+    end))
+    -- ---------- debug tools ----------
+    function Boost.dump()
+        print("[Interact] map=" .. CurMap .. " | module=" .. tostring(ensureMapNet() ~= nil))
+        if not MapNet then return end
+        local ok, all = pcall(MapNet.getInteractables)
+        if not ok or type(all) ~= "table" then
+            print("[Interact] getInteractables failed")
+            return
+        end
+        local counts = {}
+        for i, it in ipairs(all) do
+            local k = kindOf(it) or "-"
+            counts[k] = (counts[k] or 0) + 1
+            if i <= 150 then
+                local okp, path = pcall(function() return it.anchor:GetFullName() end)
+                print(string.format("[Interact] #%d verb=%s kind=%s anchor=%s", i, tostring(it.verb), k, okp and path or "?"))
+            end
+        end
+        local parts = {}
+        for k, n in pairs(counts) do parts[#parts + 1] = k .. "=" .. n end
+        print("[Interact] total=" .. #all .. " | " .. table.concat(parts, ", "))
+        for _, kind in ipairs(KIND_ORDER) do
+            local maps = {}
+            for m in pairs(Extra.Biomes[kind] or {}) do maps[#maps + 1] = m end
+            print(string.format("[Interact] %s: samples=%d learned maps=%s netCalls=%d",
+                kind, #Learned[kind], table.concat(maps, ","), NetCalls[kind]))
+        end
+        for m, p in pairs(Extra.Homes) do
+            print(string.format("[Interact] home[%s] = %.1f, %.1f, %.1f", m, p.X, p.Y, p.Z))
+        end
+    end
+    function Boost.testBell()
+        local list = interactList("Bell")
+        if #list == 0 then
+            print("[Bell test] no bells found (map " .. CurMap .. ")")
+            return
+        end
+        local it = list[1]
+        pcall(function()
+            for k, v in pairs(it) do
+                print(("[Bell test] field %s = %s (%s)"):format(tostring(k), tostring(v), typeof(v)))
+            end
+        end)
+        standAt(it, 8, true)
+        task.wait(math.max(0.4, Preferences.SettleMs / 1000))
+        local before = NetCalls.Bell
+        local ok, a, b = pcall(it.poke)
+        print(("[Bell test] poke ok=%s ret1=%s ret2=%s"):format(tostring(ok), tostring(a), tostring(b)))
+        task.wait(0.6)
+        print(("[Bell test] game ringBell calls caused by poke: %d (map %s, bells %d)")
+            :format(NetCalls.Bell - before, CurMap, #list))
+        local _, hrp = getAlive()
+        local okp, p = pcall(function() return posOf(it.anchor) end)
+        if hrp and okp then
+            print(("[Bell test] distance player->bell: %.1f"):format((hrp.Position - p).Magnitude))
+        end
+    end
+    -- ---------- overlay lines ----------
+    local function bucketLine(name, key, extra)
+        local b = Bucket[key]
+        return string.format("%s: %s | %.1f/s | fired %d%s", name, b.status, b.rate, b.sent, extra or "")
+    end
+    function Boost.appendLines(lines)
+        local anyBoost, out = false, 0
+        for _, key in ipairs(RateFeatures) do
+            if State[key] then
+                anyBoost = true
+                out += Bucket[key].rate
+            end
+        end
+        if anyBoost then
+            lines[#lines + 1] = string.format("Out: %.0f remote/s (cap %d)", out, Preferences.TotalRps)
+        end
+        if State.QDuck then lines[#lines + 1] = bucketLine("Ducks", "QDuck") end
+        if State.QGlitch then
+            lines[#lines + 1] = string.format("Glitch: %s | open %d, closed %d",
+                GlitchStat.status, GlitchStat.visible, GlitchStat.clicks + GlitchStat.remote)
+        end
+        if State.QBell then
+            lines[#lines + 1] = bucketLine("Bell", "QBell",
+                " | found " .. #interactList("Bell") .. " | net " .. NetCalls.Bell)
+        end
+        if State.QWildlife then
+            lines[#lines + 1] = bucketLine("Wildlife", "QWildlife",
+                " | found " .. (#interactList("Fish") + #interactList("Fly"))
+                .. " | net " .. (NetCalls.Fish + NetCalls.Fly))
+        end
+        if State.QPenguin then
+            lines[#lines + 1] = bucketLine("Penguins", "QPenguin", " | samples " .. #Learned.Penguin)
+        end
+        if State.QUnknown then
+            lines[#lines + 1] = bucketLine("Unclassified", "QUnknown", " | items " .. #interactList("Unknown"))
+        end
+        if State.QHell then
+            lines[#lines + 1] = string.format("Hell: %s | falls %d", HellStat.status, HellStat.cycles)
+        end
+    end
+    -- restore the game's own functions on unload
+    function Boost.unload()
+        if QuestNet then
+            for kind, wrapper in pairs(Wrappers) do
+                local fnName = WRAP[kind]
+                if QuestNet[fnName] == wrapper and Orig[kind] then
+                    pcall(function() QuestNet[fnName] = Orig[kind] end)
+                end
+            end
+        end
+    end
+end
+-- ==========================================
+-- STATUS OVERLAY (own GUI, independent of Rayfield)
+-- ==========================================
+local Overlay = { gui = nil, text = nil }
+local function buildOverlay()
+    local parent
+    if gethui then
+        local ok, h = pcall(gethui)
+        if ok then parent = h end
+    end
+    parent = parent or PlayerGui
+    if not parent then return end
+    local ok, err = pcall(function()
+        local gui = Instance.new("ScreenGui")
+        gui.Name = "FarmStatus"
+        gui.ResetOnSpawn = false
+        gui.IgnoreGuiInset = true
+        gui.DisplayOrder = 50
+        gui.Enabled = Preferences.Overlay
+        gui.Parent = parent
+        GuiBefore[gui] = true
+        local frame = Instance.new("Frame")
+        frame.BackgroundColor3 = Color3.new(0, 0, 0)
+        frame.BackgroundTransparency = 0.5
+        frame.BorderSizePixel = 0
+        frame.AnchorPoint = Vector2.new(0.5, 0)
+        frame.Position = UDim2.new(0.5, 0, 0, 4)
+        frame.Size = UDim2.fromOffset(0, 0)
+        frame.AutomaticSize = Enum.AutomaticSize.XY
+        frame.Active = true
+        frame.Parent = gui
+        local pad = Instance.new("UIPadding")
+        pad.PaddingTop, pad.PaddingBottom = UDim.new(0, 4), UDim.new(0, 4)
+        pad.PaddingLeft, pad.PaddingRight = UDim.new(0, 6), UDim.new(0, 6)
+        pad.Parent = frame
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(0, 6)
+        corner.Parent = frame
+        local txt = Instance.new("TextLabel")
+        txt.BackgroundTransparency = 1
+        txt.Size = UDim2.fromOffset(0, 0)
+        txt.AutomaticSize = Enum.AutomaticSize.XY
+        txt.Font = Enum.Font.Code
+        txt.TextSize = 12
+        txt.TextColor3 = Color3.new(1, 1, 1)
+        txt.TextXAlignment = Enum.TextXAlignment.Left
+        txt.Text = "Auto Farm"
+        txt.Parent = frame
+        -- drag with mouse / touch
+        local dragging, dragStart, startPos = false, nil, nil
+        local function isPointer(i)
+            return i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch
+        end
+        track(frame.InputBegan:Connect(function(i)
+            if isPointer(i) then
+                dragging, dragStart, startPos = true, i.Position, frame.Position
+            end
+        end))
+        track(UserInputService.InputChanged:Connect(function(i)
+            if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+                local d = i.Position - dragStart
+                frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+            end
+        end))
+        track(UserInputService.InputEnded:Connect(function(i)
+            if isPointer(i) then dragging = false end
+        end))
+        Overlay.gui, Overlay.text = gui, txt
+        track(gui)
+    end)
+    if not ok then warn("[AutoFarm] overlay failed: " .. tostring(err)) end
+end
+-- ==========================================
+-- RAYFIELD UI HELPERS (all defensive)
+-- ==========================================
+local ICON = 93364949241311
+local Building = true
+local function notify(message)
+    if Destroyed or not Preferences.Notifications then return end
+    pcall(function()
+        Rayfield:Notify({
+            title = "Auto Farm", name = "Auto Farm",
+            content = message, text = message, message = message,
+            duration = 3,
+        })
+    end)
+end
+local function addElement(tab, method, cfg)
+    local ok, el = pcall(function() return tab[method](tab, cfg) end)
+    if not ok then
+        warn("[AutoFarm] " .. method .. " failed: " .. tostring(el))
+        return nil
+    end
+    return el
+end
+local function safeCall(obj, method, ...)
+    if obj == nil then return false end
+    local args = table.pack(...)
+    return pcall(function()
+        local f = obj[method]
+        if type(f) ~= "function" then error("no method " .. method) end
+        return f(obj, table.unpack(args, 1, args.n))
+    end)
+end
+local function section(tab, name)
+    local ok = pcall(function() tab:CreateSection({ name = name }) end)
+    if not ok then pcall(function() tab:CreateSection(name) end) end
+end
+local function toggle(tab, name, source, key, onChanged)
+    local el = addElement(tab, "CreateToggle", {
+        name = name,
+        default = source[key],
+        currentValue = source[key],
+        callback = function(value)
+            if Building or Destroyed then return end
+            source[key] = value and true or false
+            saveConfig()
+            if onChanged then
+                local ok, err = pcall(onChanged, source[key])
+                if not ok then warn("[AutoFarm] toggle handler: " .. tostring(err)) end
+            end
+        end,
+    })
+    if el and source[key] then safeCall(el, "Set", true) end
+    return el
+end
+local function slider(tab, name, source, key, minV, maxV, step, onChanged)
+    return addElement(tab, "CreateSlider", {
+        name = name,
+        min = minV, max = maxV,
+        range = { minV, maxV },
+        increment = step, step = step,
+        default = source[key],
+        currentValue = source[key],
+        callback = function(value)
+            if Building or Destroyed then return end
+            local n = tonumber(value)
+            if not n then return end
+            source[key] = math.clamp(math.floor(n + 0.5), minV, maxV)
+            saveConfig()
+            if onChanged then pcall(onChanged, source[key]) end
+        end,
+    })
+end
+local function button(tab, name, fn)
+    return addElement(tab, "CreateButton", {
+        name = name,
+        callback = function()
+            local ok, err = pcall(fn)
+            if not ok then warn("[AutoFarm] button '" .. name .. "': " .. tostring(err)) end
+        end,
+    })
+end
+-- ==========================================
+-- WINDOW + TABS
+-- ==========================================
+local window = Rayfield:CreateWindow({
+    name = "Auto Farm",
+    subtitle = "v" .. VERSION .. " | Rayfield Gen2",
+    sidebarLayout = true,
+})
+local MainTab = window:CreateTab({ name = "Main", icon = ICON })
+local MilTab = window:CreateTab({ name = "Milestones", icon = ICON })
+-- ---------- BIOMES + CHRISTMAS ----------
+do
+    local BiomeTab = window:CreateTab({ name = "Biomes", icon = ICON })
+    local XmasTab = window:CreateTab({ name = "Christmas", icon = ICON })
+    section(BiomeTab, "World Anchor")
+    toggle(BiomeTab, "World Anchor (auto-extend)", State, "AutoAnchor")
+    button(BiomeTab, "Reset anchor timer", function()
+        Extra.Timers.anchor = 0
+        saveConfig()
+        notify("Anchor timer reset")
+    end)
+    section(BiomeTab, "Biomes to extend")
+    local function addBiome(map)
+        toggle(BiomeTab, "Extend: " .. map:sub(1, 1):upper() .. map:sub(2), Extra.Anchor, map)
+    end
+    local maps = {}
+    for m in pairs(Extra.Anchor) do maps[#maps + 1] = m end
+    table.sort(maps)
+    for _, m in ipairs(maps) do addBiome(m) end
+    Auto.addToggle = addBiome
+    section(XmasTab, "Santa's Presents")
+    toggle(XmasTab, "Auto open presents (teleports to Santa)", State, "AutoPresents")
+    toggle(XmasTab, "Catch winning numbers (5000, 10000 ... 50000)", State, "PresentTargets")
+    toggle(XmasTab, "Save present for a winning number", State, "PresentSave")
+    slider(XmasTab, "Start holding when target is within (presents)", Preferences, "PresentWindow", 5, 500, 5)
+    slider(XmasTab, "Fire early by (presents)", Preferences, "PresentLead", 0, 10, 1)
+    slider(XmasTab, "Max hold time (min)", Preferences, "PresentWaitMin", 1, 120, 1)
+    slider(XmasTab, "Present cooldown fallback (sec)", Preferences, "PresentCooldown", 60, 3600, 10)
+    button(XmasTab, "Read present counter (F9)", function()
+        if Auto.testCounter then task.spawn(Auto.testCounter) end
+    end)
+    button(XmasTab, "Reset present timer", function()
+        Extra.Timers.present = 0
+        saveConfig()
+        notify("Present timer reset")
+    end)
+end
+local SettingsTab = window:CreateTab({ name = "Settings", icon = ICON })
+collectRayfieldGuis()
+-- ---------- MAIN ----------
+section(MainTab, "Automation")
+toggle(MainTab, "Auto-farm cubes", State, "Cubes")
+toggle(MainTab, "Auto-collect money", State, "Money")
+toggle(MainTab, "Auto-upgrade (All Trees)", State, "Upgrade")
+section(MainTab, "Quests & Milestones")
+toggle(MainTab, "Auto-claim Quests & Milestones", State, "AutoQuests")
+section(MainTab, "Crates")
+toggle(MainTab, "Crates auto-buy", State, "Buy")
+for _, rarity in ipairs(Rarities) do
+    toggle(MainTab, "  Buy: " .. rarity.Name, State, rarity.Name)
+end
+toggle(MainTab, "Crates auto-claim", State, "Claim")
+-- ---------- MILESTONES ----------
+section(MilTab, "Milestone Farm (Walk / Jump)")
+toggle(MilTab, "Auto-walk (Distance)", State, "AutoWalk", function(val)
+    local _, hrp = getAlive()
+    WalkStartPos = nil
+    if not val then
+        restoreWalk()
+        if hrp then hrp.AssemblyLinearVelocity = Vector3.zero end
+    end
+end)
+toggle(MilTab, "Physical walking (needed for jumps)", State, "PhysWalk")
+toggle(MilTab, "Auto-jump (real jumps)", State, "AutoJump", function(val)
+    if not val then restoreJump() end
+end)
+toggle(MilTab, "Alternate walk / jump phases", State, "Phases")
+toggle(MilTab, "Noclip", State, "Noclip", function(val)
+    if not val then restoreNoclip() end
+end)
+toggle(MilTab, "Auto-pick jump method (reads Pins)", State, "JumpAuto")
+slider(MilTab, "Jump method (1 key, 2 state, 3 both, 4 prop)", Preferences, "JumpMode", 1, 4, 1)
+slider(MilTab, "Walk Speed", Preferences, "WalkSpeed", 5, 500, 5)
+slider(MilTab, "Walk Radius (15+ for physical)", Preferences, "WalkRadius", 1, 100, 1)
+slider(MilTab, "Jump Power override (0 = game's own)", Preferences, "JumpPowerOv", 0, 100, 1)
+slider(MilTab, "Jump Delay (ms, min 250 is used)", Preferences, "JumpDelayMs", 0, 1000, 25)
+slider(MilTab, "Walk phase (sec)", Preferences, "WalkPhaseSec", 5, 600, 5)
+slider(MilTab, "Jump phase (sec)", Preferences, "JumpPhaseSec", 5, 600, 5)
+button(MilTab, "Reset Walk Center (also sets home)", function()
+    local _, hrp = getAlive()
+    if hrp then
+        WalkStartPos = hrp.Position
+        setHome(hrp.Position)
+        writeConfig()
+        notify("Walk center and home updated")
+    end
+end)
+toggle(MilTab, "Return home (after map change / drift)", State, "ReturnHome")
+toggle(MilTab, "One home for all maps", State, "GlobalHome")
+button(MilTab, "Set home here", function()
+    local _, hrp = getAlive()
+    if not hrp then
+        notify("No character")
+        return
+    end
+    local p = hrp.Position
+    setHome(p)
+    writeConfig()
+    WalkStartPos = nil
+    if Move.clearHome then Move.clearHome() end
+    notify(("Home [%s]: %.0f, %.0f, %.0f"):format(homeKey(CurMap), p.X, p.Y, p.Z))
+    print("[AutoFarm] home set", homeKey(CurMap), p)
+end)
+button(MilTab, "Go home now", function()
+    local _, hrp = getAlive()
+    local home = getHome(CurMap)
+    if hrp and home then
+        teleportTo(hrp, home)
+    else
+        notify("No home set")
+    end
+end)
+button(MilTab, "Probe jump counter (F9)", function()
+    if Move.probe then task.spawn(Move.probe) end
+end)
+section(MilTab, "Custom cubes (place 100,000)")
+toggle(MilTab, "Auto-place custom cubes", State, "Place", function()
+    Place.sent, Place.err, Place.t0 = 0, 0, os.clock()
+end)
+slider(MilTab, "Place interval (ms)", Preferences, "PlaceMs", 100, 3000, 25)
+slider(MilTab, "Place position jitter (studs)", Preferences, "PlaceJitter", 0, 50, 1)
+button(MilTab, "Place point = my X/Z", function()
+    local _, hrp = getAlive()
+    if hrp then
+        Place.pos = Vector3.new(math.floor(hrp.Position.X + 0.5), Place.pos.Y, math.floor(hrp.Position.Z + 0.5))
+        notify(("Place point: %d, %d"):format(Place.pos.X, Place.pos.Z))
+    end
+end)
+button(MilTab, "Reset place counter", function()
+    Place.sent, Place.err, Place.t0 = 0, 0, os.clock()
+end)
+section(MilTab, "Milestone Boost")
+toggle(MilTab, "Ducks (quack)", State, "QDuck")
+toggle(MilTab, "Glitch error windows", State, "QGlitch")
+toggle(MilTab, "Bell in Heaven", State, "QBell")
+toggle(MilTab, "Fish (Heaven) / Butterflies (Golden)", State, "QWildlife")
+toggle(MilTab, "Teleport to bells / butterflies (only)", State, "BellTP")
+toggle(MilTab, "Penguins (Arctic)", State, "QPenguin")
+toggle(MilTab, "Hell deaths (only in Hell biome)", State, "QHell")
+toggle(MilTab, "Poke unclassified items (special maps)", State, "QUnknown")
+toggle(MilTab, "Ignore biome check", State, "AnyBiome")
+slider(MilTab, "Total boost cap per second (all features)", Preferences, "TotalRps", 10, 300, 5)
+slider(MilTab, "Duck rate per second (30 is enough)", Preferences, "QuestRate", 1, 120, 5)
+slider(MilTab, "Bell rate per second", Preferences, "BellRate", 1, 40, 1)
+slider(MilTab, "Bell ring gap (ms per bell)", Preferences, "BellGapMs", 0, 2000, 50)
+slider(MilTab, "Stay at one bell (sec)", Preferences, "FocusSec", 3, 120, 1)
+slider(MilTab, "Fish/Butterfly rate per second", Preferences, "WildRate", 1, 40, 1)
+slider(MilTab, "Butterfly knock gap (ms per butterfly)", Preferences, "FlyGapMs", 100, 10000, 100)
+slider(MilTab, "Fish gap (ms per fish)", Preferences, "FishGapMs", 0, 2000, 50)
+slider(MilTab, "Settle time at target (ms)", Preferences, "SettleMs", 0, 2000, 50)
+slider(MilTab, "Penguin rate per second", Preferences, "PenguinRps", 1, 40, 1)
+slider(MilTab, "Unclassified rate per second", Preferences, "UnknownRate", 1, 40, 1)
+-- ---------- SETTINGS ----------
+section(SettingsTab, "Overnight & Performance")
+toggle(SettingsTab, "Night Mode (Pause 3D Render)", Preferences, "NightLowGPU", function(val)
+    pcall(function() RunService:Set3dRenderingEnabled(not val) end)
+    if setfpscap then
+        if val then
+            NightFpsActive = true
+            pcall(setfpscap, NIGHT_FPS)
+        else
+            NightFpsActive = false
+            pcall(setfpscap, Preferences.FpsLimit == 0 and 999 or Preferences.FpsLimit)
+        end
+    end
+    notify(val and ("Night Low-GPU Mode ON (" .. NIGHT_FPS .. " FPS)") or "3D Rendering Restored")
+end)
+toggle(SettingsTab, "Anti-AFK Protection", Preferences, "AntiAFK")
+slider(SettingsTab, "FPS Limit (0 = Uncapped)", Preferences, "FpsLimit", 0, 360, 5, function(v)
+    if setfpscap and not Preferences.NightLowGPU then
+        pcall(setfpscap, v == 0 and 999 or v)
+    end
+end)
+section(SettingsTab, "Interface")
+toggle(SettingsTab, "Notifications", Preferences, "Notifications")
+toggle(SettingsTab, "Status overlay (drag to move)", Preferences, "Overlay", function(val)
+    if Overlay.gui then Overlay.gui.Enabled = val end
+end)
+section(SettingsTab, "Debug")
+toggle(SettingsTab, "Log every game remote call (F9)", State, "DebugLog")
+button(SettingsTab, "Test bell ring (F9)", function()
+    if Boost.testBell then task.spawn(Boost.testBell) end
+end)
+button(SettingsTab, "Dump interactables (F9)", function()
+    if Boost.dump then Boost.dump() end
+end)
+section(SettingsTab, "Danger zone")
+-- ==========================================
+-- UNLOAD
+-- ==========================================
+local function unloadAll()
+    if Destroyed then return end
+    Destroyed = true
+    for k in pairs(State) do State[k] = false end
+    if Boost.unload then pcall(Boost.unload) end
+    local ok, err = pcall(cleanupAll)
+    if not ok then warn("[AutoFarm] cleanup error: " .. tostring(err)) end
+    for _, obj in ipairs({ window, Rayfield }) do
+        for _, m in ipairs({ "Destroy", "Unload", "Close" }) do
+            pcall(function()
+                local f = obj[m]
+                if type(f) == "function" then f(obj) end
+            end)
+        end
+    end
+    for _, g in ipairs(RayfieldGuis) do
+        pcall(function() g:Destroy() end)
+    end
+    table.clear(RayfieldGuis)
+    if Overlay.gui then pcall(function() Overlay.gui:Destroy() end) end
+    if getgenv then getgenv().__FarmUnload = nil end
+    print("[AutoFarm] unloaded")
+end
+if getgenv then getgenv().__FarmUnload = unloadAll end
+button(SettingsTab, "Unload Script", unloadAll)
+-- ==========================================
+-- STATUS UPDATER (overlay text)
+-- ==========================================
+buildOverlay()
+track(task.spawn(function()
+    while not Destroyed do
+        if Overlay.text and Preferences.Overlay then
+            local lines = { "Auto Farm v" .. VERSION .. "  [" .. CurMap .. "]" }
+            if State.AutoAnchor then
+                lines[#lines + 1] = string.format("Anchor: %s | next %s | used %d",
+                    Auto.anchor.status, Auto.left("anchor"), Auto.anchor.count)
+            end
+            if State.AutoPresents then
+                local c = Auto.counter and Auto.counter.value
+                local rate = Auto.presentRate and Auto.presentRate()
+                local tgt = c and Auto.nextTarget and Auto.nextTarget(c)
+                lines[#lines + 1] = string.format("Presents: %s | next %s | opened %d | last #%s",
+                    Auto.present.status, Auto.left("present"), Auto.present.count, tostring(Auto.present.lastNumber or "-"))
+                lines[#lines + 1] = string.format("  global %s%s%s",
+                    tostring(c or "?"),
+                    rate and string.format(" (%.0f/min)", rate * 60) or "",
+                    tgt and string.format(" | target #%d", tgt) or "")
+            end
+            if State.Place then
+                lines[#lines + 1] = string.format("Cubes: %d / 100000 | %.2f/s | err %d",
+                    Place.sent, Place.sent / math.max(os.clock() - Place.t0, 1), Place.err)
+            end
+            if State.AutoWalk or State.AutoJump then
+                local ph = ""
+                if State.AutoWalk and State.AutoJump and State.Phases then
+                    local len = (Move.phase == "walk") and Preferences.WalkPhaseSec or Preferences.JumpPhaseSec
+                    ph = string.format(" | %s %ds", Move.phase, math.max(0, math.floor(len - (os.clock() - Move.phaseT))))
+                end
+                local paused = ""
+                if HellActive or CurMap == "hell" then
+                    paused = " | paused (Hell)"
+                elseif os.clock() < ApproachHold then
+                    paused = " | paused (at target)"
+                end
+                lines[#lines + 1] = string.format("Move: %.1f st/s | jumps %d (%.1f/s) jr %d | ws %d jp %s%s%s",
+                    Move.sps, Move.jumps, Move.jps, Move.jr, Preferences.WalkSpeed,
+                    Preferences.JumpPowerOv > 0 and tostring(Preferences.JumpPowerOv) or "game", ph, paused)
+                if State.AutoJump then
+                    lines[#lines + 1] = string.format("Jump: method %s | gap %dms | Pins %s | %s",
+                        JUMP_MODES[Preferences.JumpMode] or "?",
+                        math.max(Preferences.JumpDelayMs, 250),
+                        JumpChk.pin and string.format("%.1fK", JumpChk.pin / 1000) or "n/a",
+                        JumpChk.note)
+                end
+                local hk = homeKey(CurMap)
+                local h = getHome(CurMap)
+                local _, hrp = getAlive()
+                local dist = (h and hrp) and math.floor(flatDist(hrp.Position, h)) or -1
+                lines[#lines + 1] = string.format("Home[%s]: %s | dist %d%s",
+                    hk, h and string.format("%.0f,%.0f,%.0f", h.X, h.Y, h.Z) or "none", dist,
+                    State.ReturnHome and "" or " | return OFF")
+            end
+            if Boost.appendLines then pcall(Boost.appendLines, lines) end
+            pcall(function() Overlay.text.Text = table.concat(lines, "\n") end)
+            task.wait(0.5)
+        else
+            task.wait(1)
+        end
+    end
+end))
+task.delay(1, function()
+    if not Destroyed then collectRayfieldGuis() end
+    Building = false
+end)
+notify("v" .. VERSION .. " loaded (" .. QuestCount .. " quests)")
